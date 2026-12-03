@@ -95,18 +95,18 @@ final class Engine {
                 let process = try database.start()
                 defer { Command.stop(process) }
                 if project.kind == .wordpress {
-                    try WordPress(project: project, paths: paths).install(settings: settings, password: database.password())
+                    try WordPress(project: project, paths: paths).install(settings: settings, password: database.password()) {
+                        try store.save(project)
+                    }
+                    return project.id
                 }
             }
             try store.save(project)
             return project.id
         } catch {
-            // Keep downloaded project files and their private settings if catalog persistence fails.
-            if project.kind != .wordpress || !FileManager.default.fileExists(atPath: paths.wpConfig.path) {
-                try? FileManager.default.removeItem(at: paths.root)
-                try? passwords.remove(project.id, "login")
-                try? passwords.remove(project.id, "admin")
-            }
+            try? FileManager.default.removeItem(at: paths.root)
+            try? passwords.remove(project.id, "login")
+            try? passwords.remove(project.id, "admin")
             throw error
         }
     }

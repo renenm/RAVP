@@ -42,7 +42,7 @@ These credentials are defaults for local development. The login has privileges o
 | --- | --- |
 | `npm run dev` | Frontend preview in a browser |
 | `npm run app` | Native arm64 app in `build/RAVP.app` |
-| `npm test` | Project validation and SQLite tests |
+| `npm test` | Project validation, SQLite and offline WordPress installation tests |
 | `npm test -- --mariadb` | Real two-instance integration tests with Homebrew MariaDB |
 | `npm run release:local` | DMG, ZIP and SHA-256 checksums in `release/` |
 | `npm run release:local -- --zip-only` | ZIP and SHA-256 checksum |

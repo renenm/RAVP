@@ -4,7 +4,8 @@ struct WordPress {
     let project: Project
     let paths: ProjectPaths
 
-    func install(settings: DatabaseSettings, password: String) throws {
+    func install(settings: DatabaseSettings, password: String,
+                 download: (URL) throws -> Void = WordPress.downloadArchive, save: () throws -> Void) throws {
         let files = FileManager.default
         let destination = URL(fileURLWithPath: project.folder)
         guard try files.contentsOfDirectory(atPath: destination.path).allSatisfy({ $0 == ".DS_Store" }) else {
@@ -14,7 +15,34 @@ struct WordPress {
         try files.createDirectory(at: working, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: working) }
         let archive = working.appendingPathComponent("latest.tar.gz")
-        let source = working.appendingPathComponent("source")
+        try download(archive)
+        let extracted = try extract(archive, in: working)
+
+        let config = """
+            <?php
+            require \(phpString(paths.wpConfig.path));
+            if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');
+            require ABSPATH . 'wp-settings.php';
+            """
+        try writePrivate(config, to: extracted.appendingPathComponent("wp-config.php"))
+        var installed: [URL] = []
+        do {
+            try writeSettings(settings, password: password)
+            for item in try files.contentsOfDirectory(at: extracted, includingPropertiesForKeys: nil) {
+                let target = destination.appendingPathComponent(item.lastPathComponent)
+                try files.moveItem(at: item, to: target)
+                installed.append(target)
+            }
+            try save()
+        } catch {
+            for target in installed.reversed() { try? files.removeItem(at: target) }
+            try? files.removeItem(at: paths.wpConfig)
+            throw error
+        }
+    }
+
+    private static func downloadArchive(_ archive: URL) throws {
+        let source = archive.deletingLastPathComponent().appendingPathComponent("source")
         try writePrivate("", to: source)
         let endpoint = try FileHandle(forWritingTo: source)
         defer { try? endpoint.close() }
@@ -29,37 +57,38 @@ struct WordPress {
               let host = url.host, ["wordpress.org", "www.wordpress.org", "downloads.wordpress.org"].contains(host) else {
             throw Failure("WordPress redirected the download to an unrecognized source.")
         }
-        let extracted = working.appendingPathComponent("wordpress")
-        guard files.fileExists(atPath: extracted.appendingPathComponent("wp-settings.php").path),
-              let entries = files.enumerator(at: extracted, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]) else {
+    }
+
+    private func extract(_ archive: URL, in working: URL) throws -> URL {
+        let files = FileManager.default
+        let unpacked = working.appendingPathComponent("unpacked", isDirectory: true)
+        try files.createDirectory(at: unpacked, withIntermediateDirectories: false)
+        try Command.run("/usr/bin/tar", [
+            "-xzf", archive.path, "--no-same-owner", "--no-same-permissions", "--no-mac-metadata",
+            "--keep-old-files", "-C", unpacked.path
+        ], timeout: 60, failure: "RAVP could not extract the WordPress archive.")
+
+        let wordpress = unpacked.appendingPathComponent("wordpress", isDirectory: true)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+        let folder = try? wordpress.resourceValues(forKeys: keys)
+        let settings = try? wordpress.appendingPathComponent("wp-settings.php").resourceValues(forKeys: keys)
+        guard folder?.isDirectory == true, folder?.isSymbolicLink == false, settings?.isRegularFile == true else {
             throw Failure("The WordPress archive is missing required files.")
         }
+
+        var readError: Error?
+        guard let entries = files.enumerator(at: wordpress, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
+            readError = error
+            return false
+        }) else { throw Failure("RAVP could not read the extracted WordPress files.") }
         for case let file as URL in entries {
-            let resource = try file.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            let resource = try file.resourceValues(forKeys: keys)
             guard resource.isSymbolicLink == false, resource.isRegularFile == true || resource.isDirectory == true else {
                 throw Failure("The WordPress archive contains an unexpected file type.")
             }
         }
-
-        try writeSettings(settings, password: password)
-        let config = """
-            <?php
-            require \(phpString(paths.wpConfig.path));
-            if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');
-            require ABSPATH . 'wp-settings.php';
-            """
-        try writePrivate(config, to: extracted.appendingPathComponent("wp-config.php"))
-        var installed: [URL] = []
-        do {
-            for item in try files.contentsOfDirectory(at: extracted, includingPropertiesForKeys: nil) {
-                let target = destination.appendingPathComponent(item.lastPathComponent)
-                try files.moveItem(at: item, to: target)
-                installed.append(target)
-            }
-        } catch {
-            for target in installed.reversed() { try? files.removeItem(at: target) }
-            throw error
-        }
+        if let readError { throw readError }
+        return wordpress
     }
 
     func writeSettings(_ settings: DatabaseSettings, password: String) throws {

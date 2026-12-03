@@ -33,6 +33,7 @@ struct Smoke {
         try store.save(two)
         try require(Set(try store.list().map(\.id)) == Set([one.id, two.id]), "Independent projects persist")
         print("PASS project validation, profile defaults, Caddy quoting and SQLite persistence")
+        try wordpressInstallation(working: working)
         if CommandLine.arguments.contains("--mariadb") {
             try integration(working: working, one: one, two: two)
         }
@@ -45,6 +46,58 @@ struct Smoke {
     private static func rejects(_ label: String, _ value: () throws -> Void) throws {
         do { try value() } catch { return }
         throw Failure(label)
+    }
+
+    private static func wordpressInstallation(working: URL) throws {
+        let files = FileManager.default
+        let fixture = working.appendingPathComponent("fixture")
+        let source = fixture.appendingPathComponent("wordpress")
+        let destination = working.appendingPathComponent("WordPress Site")
+        let paths = ProjectPaths(root: working.appendingPathComponent("runtime"))
+        try files.createDirectory(at: source.appendingPathComponent("wp-admin"), withIntermediateDirectories: true)
+        try files.createDirectory(at: destination, withIntermediateDirectories: false)
+        try files.createDirectory(at: paths.root, withIntermediateDirectories: false)
+        try writePrivate("metadata", to: destination.appendingPathComponent(".DS_Store"))
+        try writePrivate("<?php // WordPress settings", to: source.appendingPathComponent("wp-settings.php"))
+        try writePrivate("<?php // WordPress installer", to: source.appendingPathComponent("wp-admin/install.php"))
+
+        let archive = working.appendingPathComponent("wordpress.tar.gz")
+        try Command.run("/usr/bin/tar", ["-czf", archive.path, "-C", fixture.path, "wordpress"],
+                        failure: "Could not create the WordPress test archive.")
+        let project = try Project(ProjectDraft(name: "WordPress", folder: destination.path, host: "wp.localhost",
+                                               port: 8445, kind: .wordpress, php: true))
+        let wordpress = WordPress(project: project, paths: paths)
+        func install(_ archive: URL, save: () throws -> Void) throws {
+            try wordpress.install(settings: .initial, password: "test-password", download: { target in
+                try files.copyItem(at: archive, to: target)
+            }, save: save)
+        }
+
+        let invalid = working.appendingPathComponent("invalid.tar.gz")
+        try writePrivate("invalid archive", to: invalid)
+        try rejects("Invalid WordPress archive installed") { try install(invalid) {} }
+        try require(try files.contentsOfDirectory(atPath: destination.path) == [".DS_Store"], "Invalid archive left site files")
+
+        let bootstrap = destination.appendingPathComponent("wp-config.php")
+        var saving = false
+        try rejects("Failed WordPress catalog save succeeded") {
+            try install(archive) {
+                saving = files.fileExists(atPath: bootstrap.path) && files.fileExists(atPath: paths.wpConfig.path)
+                throw Failure("Simulated catalog error")
+            }
+        }
+        try require(saving, "WordPress did not reach the catalog save")
+        try require(try files.contentsOfDirectory(atPath: destination.path) == [".DS_Store"], "Failed installation left site files")
+        try require(!files.fileExists(atPath: paths.wpConfig.path), "Failed installation left private settings")
+
+        try install(archive) {}
+        let config = try String(contentsOf: bootstrap, encoding: .utf8)
+        let settings = try String(contentsOf: paths.wpConfig, encoding: .utf8)
+        try require(files.fileExists(atPath: destination.appendingPathComponent("wp-admin/install.php").path), "WordPress files were not extracted")
+        try require(config.contains(paths.wpConfig.path) && !config.contains("test-password"), "WordPress bootstrap exposes credentials")
+        try require(settings.contains("define('DB_NAME', 'app');") && settings.contains("localhost:\(paths.dbSocket.path)"),
+                    "Private WordPress settings do not use the project database")
+        print("PASS WordPress archive installation, private database settings and rollback")
     }
 
     private static func integration(working: URL, one: Project, two: Project) throws {
