@@ -28,7 +28,9 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
       - name: Install integration-test runtimes
-        run: brew install --skip-post-install --skip-link mariadb mysql@8.4 caddy nginx httpd php
+        run: |
+          brew install --skip-post-install --skip-link mariadb mysql@8.4
+          brew install caddy nginx httpd php
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_ANALYTICS: '1'

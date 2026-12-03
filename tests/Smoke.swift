@@ -233,7 +233,17 @@ struct Smoke {
             }
         }
         let engine = try Engine(root: root, programs: programs, passwords: MemoryCredentials(), authorizeStandardPorts: authorize)
-        defer { engine.stopAll() }
+        var completed = false
+        defer {
+            engine.stopAll()
+            if !completed, let entries = files.enumerator(at: root, includingPropertiesForKeys: nil) {
+                for case let file as URL in entries where file.pathExtension == "log" {
+                    if let log = try? String(contentsOf: file, encoding: .utf8), !log.isEmpty {
+                        print("\(file.lastPathComponent)\n\(log.split(separator: "\n").suffix(12).joined(separator: "\n"))")
+                    }
+                }
+            }
+        }
         let store = try ProjectStore(url: root.appendingPathComponent("projects.sqlite"))
         var projects = [Project]()
         for server in [Runtime.caddy, .nginx, .httpd] {
@@ -292,6 +302,7 @@ struct Smoke {
                     "Editing a running project did not apply dedicated routing and the PHP runtime")
         try require(try request(dedicated.project, path: "/") == "caddy:on", "Dedicated HTTPS did not serve PHP")
         try require(try request(projects[2], path: "/") == "httpd:on", "Changing a route interrupted another project")
+        completed = true
         print("PASS shared and dedicated HTTPS, Caddy/Nginx/Apache PHP, private files and live route updates")
     }
 }
