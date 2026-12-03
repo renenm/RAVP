@@ -263,12 +263,14 @@ struct Smoke {
 
         func request(_ project: Project, path: String) throws -> String {
             let output = working.appendingPathComponent("http-response")
+            let errors = root.appendingPathComponent("curl.log")
             let view = try engine.view(project.id)
             let certificateRoot = project.routed ? root.appendingPathComponent("router") : URL(fileURLWithPath: view.logs)
             let ca = certificateRoot.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
             try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
                                              "--retry", "4", "--retry-all-errors", "--retry-delay", "1", "--max-time", "3",
-                                             "--resolve", "\(project.host):\(project.httpsPort):127.0.0.1", "--cacert", ca.path,
+                                             "--connect-to", "\(project.host):\(project.httpsPort):127.0.0.1:\(project.httpsPort)",
+                                             "--cacert", ca.path, "--stderr", errors.path,
                                              "--output", output.path, project.url.absoluteString + path],
                             timeout: 20, failure: "HTTPS request for \(project.host) failed.")
             return try String(contentsOf: output, encoding: .utf8)
@@ -283,7 +285,7 @@ struct Smoke {
             let headers = working.appendingPathComponent("http-redirect-headers")
             let errors = root.appendingPathComponent("curl.log")
             try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--noproxy", "*",
-                                             "--max-time", "8", "--resolve", "\(project.host):80:127.0.0.1",
+                                             "--max-time", "8", "--connect-to", "\(project.host):80:127.0.0.1:80",
                                              "--dump-header", headers.path, "--stderr", errors.path,
                                              "--output", "/dev/null", "http://\(project.host)/"],
                             failure: "The HTTP request for the bare hostname failed.")
