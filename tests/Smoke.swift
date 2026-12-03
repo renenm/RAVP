@@ -280,11 +280,18 @@ struct Smoke {
         let config = try String(contentsOf: root.appendingPathComponent("router/Caddyfile"), encoding: .utf8)
         if config.contains("bind fd/4") {
             let project = projects[0]
-            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
-                                             "--location", "--max-time", "8", "--resolve", "\(project.host):80:127.0.0.1",
-                                             "--resolve", "\(project.host):443:127.0.0.1",
-                                             "--cacert", root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt").path,
-                                             "http://\(project.host)"], failure: "The bare hostname did not redirect to HTTPS.")
+            let headers = working.appendingPathComponent("http-redirect-headers")
+            let errors = root.appendingPathComponent("curl.log")
+            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--noproxy", "*",
+                                             "--max-time", "8", "--resolve", "\(project.host):80:127.0.0.1",
+                                             "--dump-header", headers.path, "--stderr", errors.path,
+                                             "--output", "/dev/null", "http://\(project.host)/"],
+                            failure: "The HTTP request for the bare hostname failed.")
+            let response = try String(contentsOf: headers, encoding: .utf8)
+            let lines = response.split(whereSeparator: \.isNewline)
+            try require(lines.first?.contains(" 308 ") == true && lines.contains {
+                $0.caseInsensitiveCompare("Location: \(project.url.absoluteString)/") == .orderedSame
+            }, "Unexpected HTTP redirect: \(response)")
         }
         try engine.archive(projects[0].id)
         try require(try request(projects[1], path: "/") == "nginx:on", "Removing a route interrupted another project")
