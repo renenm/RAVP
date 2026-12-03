@@ -10,6 +10,19 @@ struct Failure: LocalizedError {
 
 enum Kind: String, Codable { case existing, staticSite, wordpress }
 
+enum Routing: String, Codable {
+    case direct, shared
+    static let sharedPort = 443
+}
+
+struct ProjectOptions: Codable, Equatable {
+    var web: Runtime = .caddy
+    var php: Runtime = .php
+    var database: Runtime = .mariadb
+    var routing: Routing = .direct
+    var manageHosts = false
+}
+
 struct ProjectDraft: Decodable {
     let name: String
     let folder: String
@@ -17,6 +30,7 @@ struct ProjectDraft: Decodable {
     let port: Int
     let kind: Kind
     let php: Bool
+    var options: ProjectOptions? = nil
 }
 
 struct Project: Codable, Identifiable {
@@ -28,18 +42,26 @@ struct Project: Codable, Identifiable {
     let kind: Kind
     let php: Bool
     var database: DatabaseSettings?
-    var url: URL { URL(string: "https://\(host):\(port)")! }
+    private let options: ProjectOptions?
+    var archived: Bool?
+    var configuration: ProjectOptions { options ?? ProjectOptions() }
+    var httpsPort: Int { configuration.routing == .shared ? Routing.sharedPort : port }
+    var routed: Bool { configuration.routing == .shared || configuration.web != .caddy }
+    var supportsHostsMapping: Bool { !host.hasSuffix(".localhost") }
+    var url: URL { URL(string: "https://\(host)" + (httpsPort == Routing.sharedPort ? "" : ":\(httpsPort)"))! }
 
-    init(_ draft: ProjectDraft) throws {
+    init(_ draft: ProjectDraft, updating original: Project? = nil) throws {
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let host = draft.host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let options = draft.options ?? original?.configuration ?? ProjectOptions(routing: .shared, manageHosts: true)
         guard !name.isEmpty, name.count <= 80 else { throw Failure("Enter a project name of up to 80 characters.") }
-        guard host.utf8.count <= 253, labels.count > 1, labels.last == "localhost" || labels.last == "test",
+        guard host.utf8.count <= 253, labels.count > 1, labels.last?.range(of: "^[a-z]", options: .regularExpression) != nil,
               labels.allSatisfy({ $0.range(of: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", options: .regularExpression) != nil }) else {
-            throw Failure("Enter a valid .localhost or .test hostname.")
+            throw Failure("Enter a hostname such as my-site.local, without a scheme or port.")
         }
-        guard (1024...65535).contains(draft.port) else { throw Failure("Choose an HTTPS port between 1024 and 65535.") }
+        let customPort = (1024...65535).contains(draft.port)
+        guard options.routing == .shared || customPort else { throw Failure("Choose an HTTPS port between 1024 and 65535.") }
         var isDirectory: ObjCBool = false
         let folder = URL(fileURLWithPath: draft.folder).resolvingSymlinksInPath().standardizedFileURL
         guard draft.folder.hasPrefix("/"), folder.path != "/",
@@ -47,14 +69,27 @@ struct Project: Codable, Identifiable {
               FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw Failure("Select an existing document root.")
         }
-        self.id = UUID()
+        guard options.web.kind == .web, options.php.kind == .php, options.database.kind == .database else {
+            throw Failure("Choose a runtime in each matching category.")
+        }
+        if let original {
+            guard original.kind == draft.kind, original.kind != .wordpress || original.folder == folder.path else {
+                throw Failure("The type and document root of a managed WordPress project are fixed.")
+            }
+            guard original.configuration.database == options.database else {
+                throw Failure("The database runtime is fixed for an existing project.")
+            }
+        }
+        self.id = original?.id ?? UUID()
         self.name = name
         self.folder = folder.path
         self.host = host
-        self.port = draft.port
+        self.port = customPort ? draft.port : 8443
         self.kind = draft.kind
         self.php = draft.kind == .wordpress || draft.php
-        self.database = .initial
+        self.database = original.map(\.database) ?? .initial
+        self.options = options
+        self.archived = original?.archived
     }
 }
 
@@ -85,10 +120,15 @@ struct DatabaseSettings: Equatable, Codable {
 
 struct ProjectPaths {
     let root: URL
-    var dbData: URL { root.appendingPathComponent("mariadb", isDirectory: true) }
+    var dbData: URL { databaseDirectory(for: .mariadb) }
+    func databaseDirectory(for runtime: Runtime) -> URL {
+        root.appendingPathComponent(runtime.isMySQL ? "mysql" : "mariadb", isDirectory: true)
+    }
     var dbSocket: URL { root.appendingPathComponent("db.sock") }
     var dbPid: URL { root.appendingPathComponent("db.pid") }
-    var databaseLog: URL { root.appendingPathComponent("mariadb.log") }
+    func databaseLog(for runtime: Runtime) -> URL {
+        root.appendingPathComponent(runtime.isMySQL ? "mysql.log" : "mariadb.log")
+    }
     var phpConfig: URL { root.appendingPathComponent("php-fpm.conf") }
     var phpSocket: URL { root.appendingPathComponent("php.sock") }
     var phpLog: URL { root.appendingPathComponent("php.log") }

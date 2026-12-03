@@ -14,8 +14,12 @@ struct Database {
     let project: Project
     let paths: ProjectPaths
 
+    private var runtime: Runtime { project.configuration.database }
     private var admin: String { "ravp_admin" }
-    private var server: String { "\(programs.mariadb)/bin/mariadbd" }
+    private var server: String { executable(runtime.databaseServer) }
+    private var dataDirectory: URL { paths.databaseDirectory(for: runtime) }
+
+    private func executable(_ name: String) -> String { programs.executable(runtime, "bin/\(name)") }
 
     func password() throws -> String {
         if let password = try secrets.read(project.id, "login") { return password }
@@ -29,14 +33,14 @@ struct Database {
 
     func start() throws -> Process {
         guard let settings = project.database else { throw Failure("This project has no database.") }
-        guard programs.installed["mariadb"] == true else { throw Failure("Install the MariaDB runtime first.") }
+        guard programs.has(runtime) else { throw Failure("Install \(runtime.label) first.") }
         guard paths.dbSocket.path.utf8.count < 104 else {
             throw Failure("The database socket path is too long for macOS.")
         }
-        if !FileManager.default.fileExists(atPath: paths.dbData.path) {
+        if !FileManager.default.fileExists(atPath: dataDirectory.path) {
             try initialize(settings)
         }
-        let process = try launch(data: paths.dbData)
+        let process = try launch(data: dataDirectory)
         do {
             try ready(process, user: admin, password: administratorPassword())
             return process
@@ -47,14 +51,15 @@ struct Database {
     }
 
     private func launch(data: URL) throws -> Process {
-        try Command.launch(server, [
-            "--no-defaults", "--basedir=\(programs.mariadb)", "--datadir=\(data.path)", "--socket=\(paths.dbSocket.path)",
-            "--pid-file=\(paths.dbPid.path)", "--skip-networking", "--skip-log-bin", "--skip-general-log"
-        ], log: paths.databaseLog)
+        let args = ["--no-defaults", "--basedir=\(programs.directory(runtime))", "--datadir=\(data.path)",
+                    "--socket=\(paths.dbSocket.path)", "--pid-file=\(paths.dbPid.path)", "--tmpdir=\(paths.root.path)",
+                    "--skip-networking", "--skip-log-bin", "--skip-general-log"]
+        let mysql = runtime.isMySQL ? ["--mysqlx=OFF", "--persisted-globals-load=OFF"] : []
+        return try Command.launch(server, args + mysql, log: paths.databaseLog(for: runtime))
     }
 
     private func ready(_ process: Process, user: String, password: String) throws {
-        try Command.wait(for: process, message: "MariaDB did not become ready. See the project’s runtime logs.") {
+        try Command.wait(for: process, message: "\(runtime.label) did not become ready. See the project’s runtime logs.") {
             guard FileManager.default.fileExists(atPath: paths.dbSocket.path) else { return false }
             return (try? query("SELECT 1;", user: user, password: password)) != nil
         }
@@ -63,14 +68,17 @@ struct Database {
     private func initialize(_ settings: DatabaseSettings) throws {
         let working = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: working) }
-        let staged = working.appendingPathComponent("mariadb")
+        let staged = working.appendingPathComponent(dataDirectory.lastPathComponent)
         let managementPassword = UUID().uuidString + UUID().uuidString
         let appPassword = DatabaseSettings.initialPassword
-        try Command.run("\(programs.mariadb)/bin/mariadb-install-db", [
-            "--no-defaults", "--basedir=\(programs.mariadb)", "--datadir=\(staged.path)",
-            "--auth-root-authentication-method=normal", "--skip-test-db",
-            "--skip-networking"
-        ], timeout: 90, failure: "MariaDB could not initialize the project’s data directory.")
+        let args = ["--no-defaults", "--basedir=\(programs.directory(runtime))", "--datadir=\(staged.path)",
+                    "--tmpdir=\(working.path)"]
+        let initializer = runtime.isMySQL ? server : executable("mariadb-install-db")
+        let initialize = runtime.isMySQL ? ["--initialize-insecure"] : [
+            "--auth-root-authentication-method=normal", "--skip-test-db", "--skip-networking"
+        ]
+        try Command.run(initializer, args + initialize, timeout: 120,
+                        failure: "\(runtime.label) could not initialize the project’s data directory.")
 
         let process = try launch(data: staged)
         do {
@@ -88,7 +96,7 @@ struct Database {
             try secrets.write(managementPassword, project.id, "admin")
             try secrets.write(appPassword, project.id, "login")
             Command.stop(process)
-            try FileManager.default.moveItem(at: staged, to: paths.dbData)
+            try FileManager.default.moveItem(at: staged, to: dataDirectory)
         } catch {
             Command.stop(process)
             try? secrets.remove(project.id, "login")
@@ -202,8 +210,8 @@ struct Database {
             let input = try FileHandle(forReadingFrom: sql)
             try FileManager.default.removeItem(at: sql)
             defer { try? input.close() }
-            try Command.run("\(programs.mariadb)/bin/mariadb", options + (database.map { [$0] } ?? []),
-                            input: input, output: output, failure: "MariaDB rejected the operation.")
+            try Command.run(executable(runtime.databaseClient), options + (database.map { [$0] } ?? []),
+                            input: input, output: output, failure: "\(runtime.label) rejected the operation.")
         }
     }
 
@@ -213,13 +221,14 @@ struct Database {
             try writePrivate("", to: dump)
             let output = try FileHandle(forWritingTo: dump)
             defer { try? output.close() }
-            try Command.run("\(programs.mariadb)/bin/mariadb-dump",
-                            options + ["--single-transaction", "--hex-blob", "--routines", "--events", current],
-                            timeout: 180, output: output, failure: "MariaDB could not back up the original schema.")
+            let mysql = runtime.isMySQL ? ["--set-gtid-purged=OFF", "--no-tablespaces"] : []
+            try Command.run(executable(runtime.databaseDump),
+                            options + mysql + ["--single-transaction", "--hex-blob", "--routines", "--events", current],
+                            timeout: 180, output: output, failure: "\(runtime.label) could not back up the original schema.")
             let input = try FileHandle(forReadingFrom: dump)
             defer { try? input.close() }
-            try Command.run("\(programs.mariadb)/bin/mariadb", options + [next],
-                            timeout: 180, input: input, failure: "MariaDB could not restore the schema under the new name.")
+            try Command.run(executable(runtime.databaseClient), options + [next],
+                            timeout: 180, input: input, failure: "\(runtime.label) could not restore the schema under the new name.")
         }
     }
 

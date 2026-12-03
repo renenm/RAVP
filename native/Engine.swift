@@ -4,6 +4,19 @@ import Darwin
 struct Snapshot: Encodable {
     let projects: [ProjectView]
     let runtimes: [String: Bool]
+    let runtimeChoices: [RuntimeOption]
+}
+
+struct RuntimeOption: Encodable {
+    let id: String
+    let name: String
+    let kind: RuntimeKind
+
+    init(_ runtime: Runtime) {
+        id = runtime.rawValue
+        name = runtime.label
+        kind = runtime.kind
+    }
 }
 
 struct ProjectView: Encodable {
@@ -22,18 +35,22 @@ struct DatabaseEdit: Decodable {
 }
 
 struct ProjectAction: Decodable { let id: UUID }
-struct RuntimeInstall: Decodable { let formula: String }
+struct ProjectEdit: Decodable { let id: UUID; let draft: ProjectDraft }
+struct RuntimeInstall: Decodable { let formula: Runtime }
 
 final class Engine {
     private struct ServiceSet {
         var web: Process?
+        var backend: Process?
         var php: Process?
         var database: Process?
+        var route: Route?
 
-        var all: [Process] { [web, php, database].compactMap { $0 } }
+        var all: [Process] { [web, backend, php, database].compactMap { $0 } }
 
         func stopWeb() {
             if let web { Command.stop(web) }
+            if let backend { Command.stop(backend) }
             if let php { Command.stop(php) }
         }
 
@@ -46,16 +63,26 @@ final class Engine {
     let root: URL
     private let lock: FileHandle
     private let store: ProjectStore
-    private let programs = Programs()
-    private let passwords = Passwords()
+    private let programs: Programs
+    private let passwords: any Credentials
+    private let router: Router
     private var running: [UUID: ServiceSet] = [:]
 
-    init() throws {
-        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-        root = support.appendingPathComponent("RAVP", isDirectory: true)
+    init(root customRoot: URL? = nil, programs: Programs = Programs(), passwords: any Credentials = Passwords(),
+         authorizeStandardPorts: @escaping StandardPorts.Authorize = StandardPorts.authorize) throws {
+        if let customRoot {
+            root = customRoot
+        } else {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true)
+            root = support.appendingPathComponent("RAVP", isDirectory: true)
+        }
+        self.programs = programs
+        self.passwords = passwords
+        router = Router(root: root.appendingPathComponent("router", isDirectory: true), programs: programs,
+                        authorizeStandardPorts: authorizeStandardPorts)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let fd = open(root.appendingPathComponent("app.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0o600)
+        let fd = open(root.appendingPathComponent("app.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure("Unable to open the RAVP application lock.") }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)
@@ -66,30 +93,24 @@ final class Engine {
     }
 
     func snapshot() throws -> Snapshot {
-        for (id, services) in running where !services.all.allSatisfy(\.isRunning) {
-            services.stop()
-            running.removeValue(forKey: id)
-        }
+        reapStoppedProjects()
         let views = try store.list().map { project in
             let paths = paths(project)
             return ProjectView(project: project, address: project.url.absoluteString,
-                               running: running[project.id]?.web?.isRunning == true,
+                               running: running[project.id] != nil,
                                socket: project.database.map { _ in paths.dbSocket.path }, logs: paths.root.path)
         }
-        return Snapshot(projects: views, runtimes: programs.installed)
+        return Snapshot(projects: views, runtimes: programs.installed, runtimeChoices: Runtime.allCases.map(RuntimeOption.init))
     }
 
     func create(_ draft: ProjectDraft) throws -> UUID {
         let project = try Project(draft)
-        let existing = try store.list()
-        guard !existing.contains(where: { $0.host == project.host || $0.port == project.port }) else {
-            throw Failure("A project already uses this hostname or HTTPS port.")
-        }
+        try checkAddress(project)
+        try checkRuntimes(project)
         let paths = paths(project)
         try FileManager.default.createDirectory(at: paths.root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         do {
-            try checkRuntimes(project)
             if let settings = project.database {
                 let database = Database(programs: programs, secrets: passwords, project: project, paths: paths)
                 let process = try database.start()
@@ -111,21 +132,77 @@ final class Engine {
         }
     }
 
-    func start(_ id: UUID) throws {
-        let project = try project(id)
-        if let services = running[id] {
-            if services.all.allSatisfy(\.isRunning) { return }
-            stop(id)
+    func edit(_ edit: ProjectEdit) throws {
+        let original = try project(edit.id, includeArchived: true)
+        let updated = try Project(edit.draft, updating: original)
+        try checkAddress(updated)
+        let paths = paths(original)
+        let updateAddress = original.kind == .wordpress && original.url != updated.url
+        let wasRunning = running[edit.id] != nil
+        if wasRunning { try checkRuntimes(updated) }
+        try stop(edit.id)
+        var saved = false
+        do {
+            if updateAddress { try WordPress(project: updated, paths: paths).writeAddress() }
+            try store.save(updated)
+            saved = true
+            if wasRunning { try start(edit.id) }
+        } catch {
+            let editError = error
+            do {
+                if saved { try store.save(original) }
+                if updateAddress { try WordPress(project: original, paths: paths).writeAddress() }
+                if wasRunning { try start(edit.id) }
+            } catch {
+                throw Failure("\(editError.localizedDescription) Restoring the previous project failed: \(error.localizedDescription)")
+            }
+            throw editError
         }
+    }
+
+    func archive(_ id: UUID) throws {
+        var item = try project(id)
+        let wasRunning = running[id] != nil
+        try stop(id)
+        item.archived = true
+        do { try store.save(item) }
+        catch {
+            if wasRunning { try? start(id) }
+            throw error
+        }
+    }
+
+    func restore(_ id: UUID) throws {
+        var item = try project(id, includeArchived: true)
+        try checkAddress(item)
+        item.archived = nil
+        try store.save(item)
+    }
+
+    func syncHosts() throws {
+        let hosts = try store.list().filter { $0.archived != true && $0.configuration.manageHosts && $0.supportsHostsMapping }
+        try Hosts.synchronize(hosts.map(\.host))
+    }
+
+    func start(_ id: UUID) throws {
+        reapStoppedProjects()
+        let project = try project(id)
+        if running[id] != nil { return }
         try checkRuntimes(project)
         let paths = paths(project)
-        guard !canConnect(to: project.port) else { throw Failure("The HTTPS port is already in use.") }
+        try paths.prepare()
+        let sharesPort = project.configuration.routing == .shared && running.values.contains {
+            $0.route?.project.configuration.routing == .shared
+        }
+        guard sharesPort || !canConnect(to: project.httpsPort) else { throw Failure("The HTTPS port is already in use.") }
+        if project.kind == .wordpress { try WordPress(project: project, paths: paths).writeAddress() }
         var services = ServiceSet()
         do {
             if project.database != nil {
                 services.database = try Database(programs: programs, secrets: passwords, project: project, paths: paths).start()
             }
             try startWeb(project, paths: paths, services: &services)
+            if let route = services.route { try router.apply(activeRoutes() + [route]) }
             running[id] = services
         } catch {
             services.stop()
@@ -151,29 +228,65 @@ final class Engine {
                 catch_workers_output = yes
                 """
             try writePrivate(config, to: paths.phpConfig)
-            let php = try Command.launch(programs.php, ["-y", paths.phpConfig.path, "-F"], log: paths.phpLog)
+            let php = try Command.launch(programs.executable(project.configuration.php, "sbin/php-fpm"),
+                                         ["-y", paths.phpConfig.path, "-F"], log: paths.phpLog)
             services.php = php
             try Command.wait(for: php, message: "PHP-FPM did not become ready. See the project’s runtime logs.") {
                 FileManager.default.fileExists(atPath: paths.phpSocket.path)
             }
         }
-        try writePrivate(caddyConfig(project, paths), to: paths.webConfig)
-        let caddy = try Command.launch(programs.caddy, ["run", "--adapter", "caddyfile", "--config", paths.webConfig.path],
-                                       log: paths.webLog, environment: caddyEnvironment(paths))
+        var route = Route(project: project, paths: paths)
+        if project.configuration.web != .caddy {
+            var port = try ephemeralLoopbackPort()
+            while port == project.httpsPort { port = try ephemeralLoopbackPort() }
+            services.backend = try WebBackend(project: project, paths: paths, programs: programs, port: port).start()
+            route.backend = port
+        }
+        if project.configuration.routing == .shared {
+            services.route = route
+            return
+        }
+        try writePrivate(caddyConfiguration([route]), to: paths.webConfig)
+        let caddy = try Command.launch(programs.executable(.caddy, "bin/caddy"),
+                                       ["run", "--adapter", "caddyfile", "--config", paths.webConfig.path],
+                                       log: paths.webLog, environment: caddyEnvironment(project.routed ? router.root : paths.root))
         services.web = caddy
         try Command.wait(for: caddy, message: "Caddy did not start. Check the HTTPS port and the project’s runtime logs.") {
-            canConnect(to: project.port)
+            canConnect(to: project.httpsPort)
         }
     }
 
-    func stop(_ id: UUID) { running.removeValue(forKey: id)?.stop() }
+    private func activeRoutes(excluding ids: Set<UUID> = []) -> [Route] {
+        running.compactMap { ids.contains($0.key) ? nil : $0.value.route }
+    }
+
+    private func reapStoppedProjects() {
+        var stopped = Set(running.filter { _, services in
+            !services.all.allSatisfy(\.isRunning) || (services.route != nil && !router.isRunning)
+        }.keys)
+        if stopped.contains(where: { running[$0]?.route != nil }) {
+            do { try router.apply(activeRoutes(excluding: stopped)) }
+            catch {
+                router.stop()
+                stopped.formUnion(running.filter { $0.value.route != nil }.keys)
+            }
+        }
+        for id in stopped { running.removeValue(forKey: id)?.stop() }
+    }
+
+    func stop(_ id: UUID) throws {
+        reapStoppedProjects()
+        if running[id]?.route != nil { try router.apply(activeRoutes(excluding: [id])) }
+        running.removeValue(forKey: id)?.stop()
+    }
 
     func stopAll() {
+        router.stop()
         for services in running.values { services.stop() }
         running.removeAll()
     }
 
-    func install(_ formula: String) throws { try programs.install(formula) }
+    func install(_ formula: Runtime) throws { try programs.install(formula) }
 
     func changeDatabase(_ edit: DatabaseEdit) throws {
         let original = try project(edit.id)
@@ -187,7 +300,7 @@ final class Engine {
         var updated = original
         updated.database = next
         let wasRunning = running[edit.id] != nil
-        stop(edit.id)
+        try stop(edit.id)
         var changeError: Error?
         do {
             let process = try database.start()
@@ -223,9 +336,10 @@ final class Engine {
 
     func trust(_ id: UUID) throws {
         let project = try project(id)
-        guard running[id]?.web?.isRunning == true else { throw Failure("Start the project to generate its certificate.") }
-        let paths = paths(project)
-        let certificate = paths.root.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
+        reapStoppedProjects()
+        guard running[id] != nil else { throw Failure("Start the project to generate its certificate.") }
+        let root = project.routed ? router.root : paths(project).root
+        let certificate = root.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
         guard FileManager.default.fileExists(atPath: certificate.path) else {
             throw Failure("The project’s local CA certificate is unavailable.")
         }
@@ -233,8 +347,10 @@ final class Engine {
                         timeout: 120, failure: "macOS did not add this project’s CA to your user trust settings.")
     }
 
-    private func project(_ id: UUID) throws -> Project {
-        guard let result = try store.list().first(where: { $0.id == id }) else { throw Failure("The project no longer exists.") }
+    private func project(_ id: UUID, includeArchived: Bool = false) throws -> Project {
+        guard let result = try store.list().first(where: { $0.id == id && (includeArchived || $0.archived != true) }) else {
+            throw Failure("The project no longer exists in the active workspace.")
+        }
         return result
     }
 
@@ -244,30 +360,19 @@ final class Engine {
     }
 
     private func checkRuntimes(_ project: Project) throws {
-        let installed = programs.installed
-        for runtime in ["caddy"] + (project.php ? ["php"] : []) + (project.database == nil ? [] : ["mariadb"]) {
-            guard installed[runtime] == true else { throw Failure("Install the \(runtime) runtime before starting or creating this project.") }
+        let options = project.configuration
+        let needed = Set([.caddy, options.web] + (project.php ? [options.php] : []) + (project.database == nil ? [] : [options.database]))
+        for runtime in Runtime.allCases where needed.contains(runtime) && !programs.has(runtime) {
+            throw Failure("Install \(runtime.label) before starting or creating this project.")
         }
     }
 
-    private func clearSocket(_ url: URL) throws {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return }
-            throw Failure("Unable to inspect the PHP socket.")
+    private func checkAddress(_ project: Project) throws {
+        for other in try store.list() where other.id != project.id && other.archived != true {
+            let bothShared = project.configuration.routing == .shared && other.configuration.routing == .shared
+            guard other.host != project.host, bothShared || other.httpsPort != project.httpsPort else {
+                throw Failure("A project already uses this hostname or HTTPS port.")
+            }
         }
-        guard info.st_mode & S_IFMT == S_IFSOCK else { throw Failure("The PHP socket path is blocked.") }
-        try FileManager.default.removeItem(at: url)
-    }
-
-    private func caddyEnvironment(_ paths: ProjectPaths) -> [String: String] {
-        ["XDG_DATA_HOME": paths.root.appendingPathComponent("caddy-data").path,
-         "XDG_CONFIG_HOME": paths.root.appendingPathComponent("caddy-config").path]
-    }
-
-    private func caddyConfig(_ project: Project, _ paths: ProjectPaths) -> String {
-        let socket = caddyQuote("unix/" + paths.phpSocket.path)
-        let php = project.php ? "php_fastcgi \(socket)" : "@php path_regexp php (?i)[.]php(?:/|$)\nrespond @php 404"
-        return webConfig(project, php: php, tls: "tls internal")
     }
 }

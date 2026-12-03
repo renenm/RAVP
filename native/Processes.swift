@@ -1,28 +1,88 @@
 import Foundation
 import Darwin
 
+enum RuntimeKind: String, Encodable { case web, php, database }
+
+enum Runtime: String, Codable, CaseIterable {
+    case caddy, nginx, httpd, php, mariadb, mysql
+    case php84 = "php@8.4"
+    case php83 = "php@8.3"
+    case php82 = "php@8.2"
+    case mariadb118 = "mariadb@11.8"
+    case mariadb123 = "mariadb@12.3"
+    case mysql84 = "mysql@8.4"
+
+    var kind: RuntimeKind {
+        switch self {
+        case .caddy, .nginx, .httpd: return .web
+        case .php, .php84, .php83, .php82: return .php
+        case .mariadb, .mariadb118, .mariadb123, .mysql, .mysql84: return .database
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .caddy: return "Caddy"
+        case .nginx: return "Nginx"
+        case .httpd: return "Apache HTTP Server"
+        case .php: return "PHP-FPM (Homebrew default)"
+        case .php84: return "PHP 8.4"
+        case .php83: return "PHP 8.3"
+        case .php82: return "PHP 8.2"
+        case .mariadb: return "MariaDB (Homebrew default)"
+        case .mariadb118: return "MariaDB 11.8"
+        case .mariadb123: return "MariaDB 12.3"
+        case .mysql: return "MySQL (Homebrew default)"
+        case .mysql84: return "MySQL 8.4"
+        }
+    }
+
+    var isMySQL: Bool { self == .mysql || self == .mysql84 }
+    var databaseServer: String { isMySQL ? "mysqld" : "mariadbd" }
+    var databaseClient: String { isMySQL ? "mysql" : "mariadb" }
+    var databaseDump: String { isMySQL ? "mysqldump" : "mariadb-dump" }
+
+    var executables: [String] {
+        switch kind {
+        case .web: return ["bin/\(rawValue)"]
+        case .php: return ["sbin/php-fpm"]
+        case .database:
+            let names = [databaseServer, databaseClient, databaseDump] + (isMySQL ? [] : ["mariadb-install-db"])
+            return names.map { "bin/\($0)" }
+        }
+    }
+}
+
 struct Programs {
-    let prefix = "/opt/homebrew"
+    var prefix = "/opt/homebrew"
 
     var brew: String { "\(prefix)/bin/brew" }
-    var caddy: String { "\(prefix)/bin/caddy" }
-    var php: String { "\(prefix)/opt/php/sbin/php-fpm" }
-    var mariadb: String { "\(prefix)/opt/mariadb" }
+    func directory(_ runtime: Runtime) -> String { "\(prefix)/opt/\(runtime.rawValue)" }
+
+    func executable(_ runtime: Runtime, _ path: String) -> String {
+        let installed = "\(directory(runtime))/\(path)"
+        if runtime == .caddy && !usable(installed) { return "\(prefix)/bin/caddy" }
+        return installed
+    }
+
+    func has(_ runtime: Runtime) -> Bool {
+        runtime.executables.allSatisfy { usable(executable(runtime, $0)) }
+    }
 
     var installed: [String: Bool] {
-        ["brew": usable(brew), "caddy": usable(caddy), "php": usable(php),
-         "mariadb": ["mariadbd", "mariadb-install-db", "mariadb", "mariadb-dump"].allSatisfy {
-             usable("\(mariadb)/bin/\($0)")
-         }]
+        var result = Dictionary(uniqueKeysWithValues: Runtime.allCases.map { ($0.rawValue, has($0)) })
+        result["brew"] = usable(brew)
+        return result
     }
 
     func usable(_ path: String) -> Bool { FileManager.default.isExecutableFile(atPath: path) }
 
-    func install(_ formula: String) throws {
-        guard ["caddy", "php", "mariadb"].contains(formula) else { throw Failure("Unknown runtime.") }
+    func install(_ runtime: Runtime) throws {
         guard usable(brew) else { throw Failure("Install Apple Silicon Homebrew first.") }
-        try Command.run(brew, ["install", formula], timeout: 900, environment: [
-            "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"
+        let formula = runtime.rawValue
+        let flags = runtime.kind == .database ? ["--skip-link", "--skip-post-install"] : []
+        try Command.run(brew, ["install"] + flags + [formula], timeout: 900, environment: [
+            "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1"
         ], failure: "Homebrew could not install \(formula). Check the Homebrew installation and try again.")
     }
 }
@@ -34,7 +94,7 @@ enum Command {
         process.arguments = args
         process.environment = [
             "PATH": "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": NSHomeDirectory(), "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"
+            "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"
         ].merging(environment) { _, value in value }
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -88,6 +148,22 @@ enum Command {
     }
 }
 
+enum Administrator {
+    static func run(_ executable: String, _ arguments: [String], failure: String) throws {
+        let authorize = """
+            use scripting additions
+            on run commandParts
+                set commandText to quoted form of (item 1 of commandParts)
+                repeat with part in (rest of commandParts)
+                    set commandText to commandText & " " & quoted form of (part as text)
+                end repeat
+                do shell script commandText with administrator privileges
+            end run
+            """
+        try Command.run("/usr/bin/osascript", ["-e", authorize, executable] + arguments, timeout: 120, failure: failure)
+    }
+}
+
 func canConnect(to port: Int) -> Bool {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { return false }
@@ -106,21 +182,19 @@ func caddyQuote(_ value: String) -> String {
     "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
-func webConfig(_ project: Project, php: String, tls: String) -> String {
-    return """
-    {
-      admin off
-      skip_install_trust
-      auto_https disable_redirects
+func ephemeralLoopbackPort() throws -> Int {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw Failure("Unable to open a local socket.") }
+    defer { Darwin.close(fd) }
+    var address = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+                              sin_port: 0, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")),
+                              sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let result = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0
+        }
     }
-    \(project.url.absoluteString) {
-      bind 127.0.0.1
-      \(tls)
-      root * \(caddyQuote(project.folder))
-      @private path_regexp private (?i)(^|/)([.]|wp-config[.]php(?:/|$))
-      respond @private 404
-      \(php)
-      file_server
-    }
-    """
+    guard result else { throw Failure("Unable to allocate a local backend port.") }
+    return Int(UInt16(bigEndian: address.sin_port))
 }

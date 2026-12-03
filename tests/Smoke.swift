@@ -9,7 +9,15 @@ private final class MemoryCredentials: Credentials {
 
 @main
 struct Smoke {
-    static func main() throws {
+    static func main() {
+        do { try run() }
+        catch {
+            FileHandle.standardError.write(Data("FAIL \(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func run() throws {
         let working = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(String(UUID().uuidString.prefix(8)))
         try FileManager.default.createDirectory(at: working, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: working) }
@@ -20,12 +28,18 @@ struct Smoke {
         try require(one.id != two.id && one.database == .initial && !one.php, "Project defaults")
         try require(two.php && two.database == .initial, "WordPress dependencies")
         try require(caddyQuote("/a b/\"c") == "\"/a b/\\\"c\"", "Caddy path quoting")
-        for host in ["foo..localhost", "remote.com", "x.localhost/config", "x\nlocalhost"] {
+        for host in ["foo..localhost", "x.localhost/config", "x\nlocalhost", "dev.local:443", "127.0.0.1"] {
             try rejects("Invalid host accepted") {
                 _ = try Project(ProjectDraft(name: "Invalid", folder: working.path, host: host,
                                              port: 8445, kind: .existing, php: false))
             }
         }
+        let standard = try Project(ProjectDraft(name: "Standard", folder: working.path, host: "standard.local",
+                                                port: 0, kind: .existing, php: false))
+        try require(standard.httpsPort == 443 && standard.url.absoluteString == "https://standard.local", "Standard HTTPS exposed a port")
+        let custom = try Project(ProjectDraft(name: "Custom", folder: working.path, host: "example.tld",
+                                              port: 52852, kind: .existing, php: false, options: ProjectOptions(routing: .direct)))
+        try require(custom.url.absoluteString == "https://example.tld:52852", "An explicit HTTPS port was lost")
         try rejects("System schema accepted") { try DatabaseSettings(name: "mysql", user: "root").validate() }
         try rejects("Control characters accepted") { try DatabaseSettings.validatePassword("bad\npass") }
         let store = try ProjectStore(url: working.appendingPathComponent("projects.sqlite"))
@@ -34,8 +48,18 @@ struct Smoke {
         try require(Set(try store.list().map(\.id)) == Set([one.id, two.id]), "Independent projects persist")
         print("PASS project validation, profile defaults, Caddy quoting and SQLite persistence")
         try wordpressInstallation(working: working)
+        try projectLifecycle(working: working, legacy: one)
+        try hostsFile(working: working)
+        let prefix = ProcessInfo.processInfo.environment["RAVP_TEST_HOMEBREW_PREFIX"] ?? "/opt/homebrew"
+        let programs = Programs(prefix: prefix)
         if CommandLine.arguments.contains("--mariadb") {
-            try integration(working: working, one: one, two: two)
+            try databaseIntegration(working: working, programs: programs, runtime: .mariadb)
+        }
+        if CommandLine.arguments.contains("--mysql") {
+            try databaseIntegration(working: working, programs: programs, runtime: .mysql84)
+        }
+        if CommandLine.arguments.contains("--web") {
+            try webIntegration(working: working, programs: programs)
         }
     }
 
@@ -64,7 +88,7 @@ struct Smoke {
         let archive = working.appendingPathComponent("wordpress.tar.gz")
         try Command.run("/usr/bin/tar", ["-czf", archive.path, "-C", fixture.path, "wordpress"],
                         failure: "Could not create the WordPress test archive.")
-        let project = try Project(ProjectDraft(name: "WordPress", folder: destination.path, host: "wp.localhost",
+        let project = try Project(ProjectDraft(name: "WordPress", folder: destination.path, host: "wp.local",
                                                port: 8445, kind: .wordpress, php: true))
         let wordpress = WordPress(project: project, paths: paths)
         func install(_ archive: URL, save: () throws -> Void) throws {
@@ -97,23 +121,79 @@ struct Smoke {
         try require(config.contains(paths.wpConfig.path) && !config.contains("test-password"), "WordPress bootstrap exposes credentials")
         try require(settings.contains("define('DB_NAME', 'app');") && settings.contains("localhost:\(paths.dbSocket.path)"),
                     "Private WordPress settings do not use the project database")
+        let legacy = settings.replacingOccurrences(of: "https://wp.local", with: "https://wp.local:9443")
+        try writePrivate(legacy, to: paths.wpConfig)
+        try wordpress.writeAddress()
+        try require(try String(contentsOf: paths.wpConfig, encoding: .utf8) == settings && settings.contains("https://wp.local'"),
+                    "Migrating the WordPress URL changed database settings or authentication keys")
         print("PASS WordPress archive installation, private database settings and rollback")
     }
 
-    private static func integration(working: URL, one: Project, two: Project) throws {
-        let credentials = MemoryCredentials()
-        func database(_ project: Project, _ label: String) throws -> Database {
-            let folder = working.appendingPathComponent(label)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            return Database(programs: Programs(), secrets: credentials, project: project, paths: ProjectPaths(root: folder))
+    private static func projectLifecycle(working: URL, legacy: Project) throws {
+        var saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any] ?? [:]
+        saved.removeValue(forKey: "options")
+        let project = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: saved))
+        try require(project.configuration == ProjectOptions() && !project.routed && project.httpsPort == 8443, "Legacy project address changed")
+        let root = working.appendingPathComponent("lifecycle")
+        let engine = try Engine(root: root, passwords: MemoryCredentials())
+        let store = try ProjectStore(url: root.appendingPathComponent("projects.sqlite"))
+        try store.save(project)
+        let retained = working.appendingPathComponent("project-file")
+        try writePrivate("keep this file", to: retained)
+        let update = ProjectDraft(name: "Renamed", folder: working.path, host: "renamed.localhost", port: 8444,
+                                  kind: .existing, php: true, options: ProjectOptions(web: .nginx, php: .php84, routing: .shared))
+        try engine.edit(ProjectEdit(id: project.id, draft: update))
+        let edited = try engine.view(project.id)
+        try require(edited.project.name == "Renamed" && edited.project.database == .initial && edited.socket != nil,
+                    "Editing changed database state")
+        try require(edited.project.configuration.php == .php84 && edited.address == "https://renamed.localhost", "Runtime or routing was not saved")
+        try engine.archive(project.id)
+        try require(try engine.view(project.id).project.archived == true, "Project was not archived")
+        try require(FileManager.default.fileExists(atPath: retained.path), "Archiving removed project files")
+        try engine.restore(project.id)
+        try require(try engine.view(project.id).project.archived != true, "Project was not restored")
+        var invalid = update
+        invalid.options?.database = .mysql84
+        try rejects("Editing changed the database engine in place") { try engine.edit(ProjectEdit(id: project.id, draft: invalid)) }
+        print("PASS legacy settings, project edit, archive, restore and retained data")
+    }
+
+    private static func hostsFile(working: URL) throws {
+        let file = working.appendingPathComponent("hosts")
+        let manual = "# Manual entries\n127.0.0.1 localhost manual.test\n192.0.2.1 custom.test\n"
+        try writePrivate(manual, to: file)
+        func update(_ hosts: [String]) throws {
+            try Command.run("/usr/bin/perl", ["-e", Hosts.update, "--", "write", file.path] + hosts,
+                            failure: "Hosts update was rejected.")
         }
-        let dbA = try database(one, "a")
-        let dbB = try database(two, "b")
+        try update(["zeta.tld", "alpha.local", "manual.test"])
+        let added = try String(contentsOf: file, encoding: .utf8)
+        try require(added == manual + "# BEGIN RAVP\n127.0.0.1\talpha.local\n127.0.0.1\tzeta.tld\n# END RAVP\n",
+                    "Hosts sync changed manual entries or added duplicates")
+        try rejects("Hosts sync accepted a conflicting manual hostname") { try update(["custom.test"]) }
+        try require(try String(contentsOf: file, encoding: .utf8) == added, "Failed hosts sync changed the file")
+        try update([])
+        try require(try String(contentsOf: file, encoding: .utf8) == manual, "Hosts cleanup changed manual entries")
+        print("PASS managed .local and custom hosts, manual mappings and removal")
+    }
+
+    private static func databaseIntegration(working: URL, programs: Programs, runtime: Runtime) throws {
+        let credentials = MemoryCredentials()
+        func database(_ label: String) throws -> Database {
+            let folder = working.appendingPathComponent("\(runtime.isMySQL ? "my" : "ma")-\(label)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let project = try Project(ProjectDraft(name: label, folder: working.path, host: "\(label).localhost", port: 8443,
+                                                   kind: .existing, php: false, options: ProjectOptions(database: runtime)))
+            return Database(programs: programs, secrets: credentials, project: project, paths: ProjectPaths(root: folder))
+        }
+        let dbA = try database("a")
+        let dbB = try database("b")
         let a = try dbA.start()
         defer { Command.stop(a) }
         let b = try dbB.start()
         defer { Command.stop(b) }
-        try require(dbA.paths.dbSocket != dbB.paths.dbSocket && dbA.paths.dbData != dbB.paths.dbData,
+        try require(dbA.paths.dbSocket != dbB.paths.dbSocket &&
+                    dbA.paths.databaseDirectory(for: runtime) != dbB.paths.databaseDirectory(for: runtime),
                     "Database sockets and data directories are independent")
         try dbA.query("CREATE TABLE a_only (value INT); INSERT INTO a_only VALUES (1);", user: "root", password: "root", database: "app")
         try dbB.query("CREATE TABLE b_only (value INT); INSERT INTO b_only VALUES (2);", user: "root", password: "root", database: "app")
@@ -123,7 +203,7 @@ struct Smoke {
         let new = DatabaseSettings(name: "app_copy", user: "project_user")
         let newPassword = "local test 'quote' \\ backslash"
         try dbA.change(from: .initial, to: new, password: newPassword) { password in
-            try credentials.write(password, one.id, "login")
+            try credentials.write(password, dbA.project.id, "login")
         }
         try dbA.query("SELECT * FROM a_only;", user: new.user, password: newPassword, database: new.name)
         try rejects("Old credentials remained active") {
@@ -138,6 +218,80 @@ struct Smoke {
         try rejects("The rolled-back login remained active") {
             try dbA.query("SELECT 1;", user: rollback.user, password: "transient", database: rollback.name)
         }
-        print("PASS simultaneous MariaDB instances, data isolation, credential rotation and rollback")
+        print("PASS simultaneous \(runtime.label) instances, data isolation, credential rotation and rollback")
+    }
+
+    private static func webIntegration(working: URL, programs: Programs) throws {
+        let files = FileManager.default
+        let root = working.appendingPathComponent("web test")
+        let authorize: StandardPorts.Authorize = { endpoint, http in
+            if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+                try Command.run("/usr/bin/sudo", ["-n", "/usr/bin/ruby"] + StandardPorts.arguments(endpoint, http: http),
+                                failure: "The macOS CI runner could not grant access to HTTPS port 443.")
+            } else {
+                try StandardPorts.authorize(endpoint, http: http)
+            }
+        }
+        let engine = try Engine(root: root, programs: programs, passwords: MemoryCredentials(), authorizeStandardPorts: authorize)
+        defer { engine.stopAll() }
+        let store = try ProjectStore(url: root.appendingPathComponent("projects.sqlite"))
+        var projects = [Project]()
+        for server in [Runtime.caddy, .nginx, .httpd] {
+            let site = working.appendingPathComponent("\(server.rawValue) site")
+            try files.createDirectory(at: site, withIntermediateDirectories: false)
+            try writePrivate("<?php echo '\(server.rawValue):' . ($_SERVER['HTTPS'] ?? 'off');", to: site.appendingPathComponent("index.php"))
+            try writePrivate("private", to: site.appendingPathComponent(".env"))
+            let suffix = server == .nginx ? "tld" : "local"
+            var project = try Project(ProjectDraft(name: server.label, folder: site.path, host: "\(server.rawValue).\(suffix)", port: 8443,
+                                                  kind: .existing, php: true, options: ProjectOptions(web: server, routing: .shared)))
+            project.database = nil
+            try store.save(project)
+            try engine.start(project.id)
+            try require(project.httpsPort == 443 && project.url.port == nil, "Shared project does not use a standard HTTPS address")
+            projects.append(project)
+        }
+
+        func request(_ project: Project, path: String) throws -> String {
+            let output = working.appendingPathComponent("http-response")
+            let view = try engine.view(project.id)
+            let certificateRoot = project.routed ? root.appendingPathComponent("router") : URL(fileURLWithPath: view.logs)
+            let ca = certificateRoot.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
+            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                                             "--retry", "4", "--retry-all-errors", "--retry-delay", "1", "--max-time", "3",
+                                             "--resolve", "\(project.host):\(project.httpsPort):127.0.0.1", "--cacert", ca.path,
+                                             "--output", output.path, project.url.absoluteString + path],
+                            timeout: 20, failure: "HTTPS request for \(project.host) failed.")
+            return try String(contentsOf: output, encoding: .utf8)
+        }
+        for project in projects {
+            try require(try request(project, path: "/") == "\(project.configuration.web.rawValue):on", "Wrong HTTPS backend or PHP response")
+            try rejects("Web server exposed a private project file") { _ = try request(project, path: "/.env") }
+        }
+        let config = try String(contentsOf: root.appendingPathComponent("router/Caddyfile"), encoding: .utf8)
+        if config.contains("bind fd/4") {
+            let project = projects[0]
+            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                                             "--location", "--max-time", "8", "--resolve", "\(project.host):80:127.0.0.1",
+                                             "--resolve", "\(project.host):443:127.0.0.1",
+                                             "--cacert", root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt").path,
+                                             "http://\(project.host)"], failure: "The bare hostname did not redirect to HTTPS.")
+        }
+        try engine.archive(projects[0].id)
+        try require(try request(projects[1], path: "/") == "nginx:on", "Removing a route interrupted another project")
+        try engine.restore(projects[0].id)
+        try engine.start(projects[0].id)
+        try require(try request(projects[0], path: "/") == "caddy:on", "Restoring a project did not restore its route")
+
+        let php: Runtime = programs.has(.php84) ? .php84 : .php
+        let port = try ephemeralLoopbackPort()
+        let change = ProjectDraft(name: "Dedicated", folder: projects[0].folder, host: "dedicated.localhost", port: port,
+                                  kind: .existing, php: true, options: ProjectOptions(php: php))
+        try engine.edit(ProjectEdit(id: projects[0].id, draft: change))
+        let dedicated = try engine.view(projects[0].id)
+        try require(dedicated.running && !dedicated.project.routed && dedicated.project.configuration.php == php,
+                    "Editing a running project did not apply dedicated routing and the PHP runtime")
+        try require(try request(dedicated.project, path: "/") == "caddy:on", "Dedicated HTTPS did not serve PHP")
+        try require(try request(projects[2], path: "/") == "httpd:on", "Changing a route interrupted another project")
+        print("PASS shared and dedicated HTTPS, Caddy/Nginx/Apache PHP, private files and live route updates")
     }
 }

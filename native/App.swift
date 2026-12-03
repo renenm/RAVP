@@ -73,11 +73,13 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     let result = try self.json(self.engine.snapshot())
                     DispatchQueue.main.async { replyHandler(["id": id.uuidString, "snapshot": result], nil) }
                     return
-                case "start", "stop", "trust", "open", "logs":
+                case "start", "stop", "trust", "open", "logs", "archive", "restore":
                     let id = try decoder.decode(ProjectAction.self, from: payload).id
                     switch method {
                     case "start": try self.engine.start(id)
-                    case "stop": self.engine.stop(id)
+                    case "stop": try self.engine.stop(id)
+                    case "archive": try self.engine.archive(id)
+                    case "restore": try self.engine.restore(id)
                     case "trust": try self.engine.trust(id)
                     case "open":
                         let view = try self.engine.view(id)
@@ -90,6 +92,10 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     }
                 case "changeDatabase":
                     try self.engine.changeDatabase(decoder.decode(DatabaseEdit.self, from: payload))
+                case "editProject":
+                    try self.engine.edit(decoder.decode(ProjectEdit.self, from: payload))
+                case "syncHosts":
+                    try self.engine.syncHosts()
                 case "install":
                     try self.engine.install(decoder.decode(RuntimeInstall.self, from: payload).formula)
                 default:

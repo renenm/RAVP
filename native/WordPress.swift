@@ -108,6 +108,18 @@ struct WordPress {
                          to: paths.wpConfig)
     }
 
+    func writeAddress() throws {
+        let existing = try String(contentsOf: paths.wpConfig, encoding: .utf8)
+        let address = phpString(project.url.absoluteString)
+        let updated = existing.components(separatedBy: "\n").map { line in
+            for name in ["WP_HOME", "WP_SITEURL"] where line.hasPrefix("define('\(name)',") {
+                return "define('\(name)', \(address));"
+            }
+            return line
+        }.joined(separator: "\n")
+        if updated != existing { try writePrivate(updated, to: paths.wpConfig) }
+    }
+
     private func phpString(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'") + "'"
     }

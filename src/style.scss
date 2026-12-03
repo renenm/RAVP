@@ -38,14 +38,14 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button {
   background: var(--card); border: 1px solid var(--line); border-radius: 8px; color: var(--text);
   cursor: pointer; min-height: 36px; padding: 7px 12px; font-weight: 600;
   &:hover:enabled { border-color: var(--accent); }
   &:disabled { cursor: default; opacity: .53; }
 }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .primary { background: var(--primary); color: var(--primary-text); border-color: transparent; }
 .shell { min-height: 100vh; display: grid; grid-template-columns: minmax(170px, 220px) minmax(0, 1fr); }
 .sidebar {
@@ -85,7 +85,7 @@ p { color: var(--muted); margin: 8px 0 0; }
 .choices { button[aria-pressed='true'] { background: var(--soft); color: var(--accent); border-color: var(--accent); } }
 .actions { justify-content: flex-end; }
 .field { display: grid; gap: 5px; font-weight: 600; min-width: 0; }
-input:not([type='checkbox']) {
+input:not([type='checkbox']), select {
   width: 100%; min-width: 0; background: var(--field); color: var(--text); border-radius: 7px;
   border: 1px solid var(--line); min-height: 36px; padding: 6px 9px;
 }
@@ -110,10 +110,12 @@ dl {
 code { font: 12px/1.5 ui-monospace, monospace; }
 .editing { border-top: 1px solid var(--line); margin-top: 14px; padding: 14px 0 0; }
 .runtime {
-  display: flex; justify-content: space-between; align-items: center; padding: 14px 18px;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 18px;
   & + .runtime { border-top: 1px solid var(--line); }
   p { margin-top: 0; }
 }
+.runtime-group { margin-top: 20px; .card { margin-top: 8px; } }
+.return-to-project { margin-top: 16px; }
 .empty {
   min-height: 52vh; display: grid; align-content: center; justify-items: center; gap: 10px; text-align: center;
   .primary { margin-top: 10px; }
