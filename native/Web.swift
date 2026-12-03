@@ -6,18 +6,19 @@ struct Route {
     let paths: ProjectPaths
     var backend: Int?
 
-    func site(binding: String) -> String {
+    func site(httpsPort: Int?) -> String {
         let content: String
         if let backend {
             content = "reverse_proxy 127.0.0.1:\(backend)"
         } else {
             let socket = caddyQuote("unix/" + paths.phpSocket.path)
-            let php = project.php ? "php_fastcgi \(socket)" : "@php path_regexp php (?i)[.]php(?:/|$)\nrespond @php 404"
+            let php = project.php ? "php_fastcgi \(socket) {\n  env SERVER_PORT \(project.httpsPort)\n}" :
+                "@php path_regexp php (?i)[.]php(?:/|$)\nrespond @php 404"
             content = "root * \(caddyQuote(project.folder))\n\(php)\nfile_server"
         }
         return """
-            \(project.url.absoluteString) {
-              bind \(binding)
+            \(httpsPort.map { "https://\(project.host):\($0)" } ?? project.url.absoluteString) {
+              bind 127.0.0.1
               tls internal
               @private path_regexp hidden (?i)(^|/)([.]|wp-config[.]php(?:/|$))
               respond @private 404
@@ -26,29 +27,29 @@ struct Route {
             """
     }
 
-    var redirect: String {
+    func redirect(httpPort: Int) -> String {
         """
-        http://\(project.host) {
-          bind fd/4
+        http://\(project.host):\(httpPort) {
+          bind 127.0.0.1
           redir \(project.url.absoluteString){uri} 308
         }
         """
     }
 }
 
-func caddyConfiguration(_ routes: [Route], admin: String = "off", standardPorts: Bool = false, redirectHTTP: Bool = false) -> String {
+func caddyConfiguration(_ routes: [Route], admin: String = "off", httpsPort: Int? = nil, httpPort: Int? = nil) -> String {
     let options = """
         {
           admin \(admin)
           persist_config off
           skip_install_trust
           auto_https disable_redirects
-          \(standardPorts ? "servers {\n  protocols h1 h2\n}" : "")
+          \(httpsPort != nil ? "servers {\n  protocols h1 h2\n}" : "")
         }
         """
     let ordered = routes.sorted { $0.project.host < $1.project.host }
-    let sites = ordered.map { $0.site(binding: standardPorts ? "fd/3" : "127.0.0.1") }
-    let redirects = redirectHTTP ? ordered.map(\.redirect) : []
+    let sites = ordered.map { $0.site(httpsPort: httpsPort) }
+    let redirects = httpPort.map { port in ordered.map { $0.redirect(httpPort: port) } } ?? []
     return ([options] + sites + redirects).joined(separator: "\n\n") + "\n"
 }
 
@@ -72,7 +73,8 @@ final class Router {
     let programs: Programs
     private let authorizeStandardPorts: StandardPorts.Authorize
     private var process: Process?
-    private var redirectHTTP = false
+    private var forwarder: Process?
+    private var ports: (https: Int, http: Int?)?
 
     init(root: URL, programs: Programs, authorizeStandardPorts: @escaping StandardPorts.Authorize) {
         self.root = root
@@ -80,7 +82,7 @@ final class Router {
         self.authorizeStandardPorts = authorizeStandardPorts
     }
 
-    var isRunning: Bool { process?.isRunning == true }
+    var isRunning: Bool { process?.isRunning == true && forwarder?.isRunning == true }
     private var socket: URL { root.appendingPathComponent("admin.sock") }
     private var address: String { "unix/" + socket.path }
 
@@ -88,9 +90,10 @@ final class Router {
         guard !routes.isEmpty else { stop(); return }
         guard socket.path.utf8.count < 104 else { throw Failure("The router’s socket path is too long for macOS.") }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if !isRunning { stop() }
+        let upstream = try ports ?? choosePorts()
         let config = root.appendingPathComponent("Caddyfile")
-        if !isRunning { redirectHTTP = !canConnect(to: 80) }
-        try writePrivate(caddyConfiguration(routes, admin: caddyQuote(address), standardPorts: true, redirectHTTP: redirectHTTP), to: config)
+        try writePrivate(caddyConfiguration(routes, admin: caddyQuote(address), httpsPort: upstream.https, httpPort: upstream.http), to: config)
         let caddy = programs.executable(.caddy, "bin/caddy")
         let args = ["--adapter", "caddyfile", "--config", config.path]
         let environment = caddyEnvironment(root)
@@ -101,23 +104,39 @@ final class Router {
         }
         try clearSocket(socket)
         let log = root.appendingPathComponent("caddy.log")
-        let child = try StandardPorts.launch(caddy, ["run"] + args, socket: root.appendingPathComponent("ports.sock"),
-                                             log: log, environment: environment, http: redirectHTTP, authorize: authorizeStandardPorts)
+        let child = try Command.launch(caddy, ["run"] + args, log: log, environment: environment)
         do {
             try Command.wait(for: child, message: "The HTTPS router did not start. See the router log at \(log.path).") {
-                FileManager.default.fileExists(atPath: socket.path) && routes.allSatisfy { canConnect(to: $0.project.httpsPort) }
+                FileManager.default.fileExists(atPath: socket.path) && canConnect(to: upstream.https)
             }
+            let relay = try StandardPorts.launch(httpsPort: upstream.https, httpPort: upstream.http,
+                                                 socket: root.appendingPathComponent("ports.sock"),
+                                                 log: root.appendingPathComponent("ports.log"), authorize: authorizeStandardPorts)
+            forwarder = relay
+            try Command.wait(for: relay, message: "The standard HTTPS listener did not start.") { canConnect(to: Routing.sharedPort) }
             process = child
+            ports = upstream
         } catch {
+            stop()
             Command.stop(child)
-            try? clearSocket(root.appendingPathComponent("ports.sock"))
             throw error
         }
     }
 
+    private func choosePorts() throws -> (https: Int, http: Int?) {
+        let https = try ephemeralLoopbackPort()
+        guard !canConnect(to: 80) else { return (https, nil) }
+        var http = try ephemeralLoopbackPort()
+        while http == https { http = try ephemeralLoopbackPort() }
+        return (https, http)
+    }
+
     func stop() {
+        if let forwarder { Command.stop(forwarder) }
         if let process { Command.stop(process) }
+        forwarder = nil
         process = nil
+        ports = nil
     }
 }
 
@@ -166,6 +185,7 @@ struct WebBackend {
             include \(caddyQuote(etc + "/fastcgi_params"));
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_param HTTPS on;
+            fastcgi_param SERVER_PORT \(project.httpsPort);
             fastcgi_pass \(caddyQuote("unix:" + paths.phpSocket.path));
             """ : "return 404;"
         return """
@@ -202,6 +222,7 @@ struct WebBackend {
             }
         let php = project.php ? """
             ProxyFCGISetEnvIf "true" HTTPS "on"
+            ProxyFCGISetEnvIf "true" SERVER_PORT "\(project.httpsPort)"
             <FilesMatch "(?i)[.]php$">
               SetHandler \(caddyQuote("proxy:unix:\(paths.phpSocket.path)|fcgi://localhost/"))
             </FilesMatch>

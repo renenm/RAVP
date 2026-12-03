@@ -224,12 +224,13 @@ struct Smoke {
     private static func webIntegration(working: URL, programs: Programs) throws {
         let files = FileManager.default
         let root = working.appendingPathComponent("web test")
-        let authorize: StandardPorts.Authorize = { endpoint, http in
+        let authorize: StandardPorts.Authorize = { endpoint, httpsPort, httpPort, log in
             if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
-                try Command.run("/usr/bin/sudo", ["-n", "/usr/bin/ruby"] + StandardPorts.arguments(endpoint, http: http),
+                let arguments = StandardPorts.arguments(endpoint, httpsPort: httpsPort, httpPort: httpPort, log: log)
+                try Command.run("/usr/bin/sudo", ["-n", "/usr/bin/ruby"] + arguments,
                                 failure: "The macOS CI runner could not grant access to HTTPS port 443.")
             } else {
-                try StandardPorts.authorize(endpoint, http: http)
+                try StandardPorts.authorize(endpoint, httpsPort: httpsPort, httpPort: httpPort, log: log)
             }
         }
         let engine = try Engine(root: root, programs: programs, passwords: MemoryCredentials(), authorizeStandardPorts: authorize)
@@ -249,7 +250,8 @@ struct Smoke {
         for server in [Runtime.caddy, .nginx, .httpd] {
             let site = working.appendingPathComponent("\(server.rawValue) site")
             try files.createDirectory(at: site, withIntermediateDirectories: false)
-            try writePrivate("<?php echo '\(server.rawValue):' . ($_SERVER['HTTPS'] ?? 'off');", to: site.appendingPathComponent("index.php"))
+            let php = "<?php echo '\(server.rawValue):' . ($_SERVER['HTTPS'] ?? 'off') . ':' . $_SERVER['SERVER_PORT'];"
+            try writePrivate(php, to: site.appendingPathComponent("index.php"))
             try writePrivate("private", to: site.appendingPathComponent(".env"))
             let suffix = server == .nginx ? "tld" : "local"
             var project = try Project(ProjectDraft(name: server.label, folder: site.path, host: "\(server.rawValue).\(suffix)", port: 8443,
@@ -276,11 +278,13 @@ struct Smoke {
             return try String(contentsOf: output, encoding: .utf8)
         }
         for project in projects {
-            try require(try request(project, path: "/") == "\(project.configuration.web.rawValue):on", "Wrong HTTPS backend or PHP response")
+            let expected = "\(project.configuration.web.rawValue):on:443"
+            let body = try request(project, path: "/")
+            try require(body == expected, "Wrong HTTPS backend or PHP response. Expected \(expected), got \(body)")
             try rejects("Web server exposed a private project file") { _ = try request(project, path: "/.env") }
         }
         let config = try String(contentsOf: root.appendingPathComponent("router/Caddyfile"), encoding: .utf8)
-        if config.contains("bind fd/4") {
+        if config.contains("http://\(projects[0].host):") {
             let project = projects[0]
             let headers = working.appendingPathComponent("http-redirect-headers")
             let errors = root.appendingPathComponent("curl.log")
@@ -296,10 +300,10 @@ struct Smoke {
             }, "Unexpected HTTP redirect: \(response)")
         }
         try engine.archive(projects[0].id)
-        try require(try request(projects[1], path: "/") == "nginx:on", "Removing a route interrupted another project")
+        try require(try request(projects[1], path: "/") == "nginx:on:443", "Removing a route interrupted another project")
         try engine.restore(projects[0].id)
         try engine.start(projects[0].id)
-        try require(try request(projects[0], path: "/") == "caddy:on", "Restoring a project did not restore its route")
+        try require(try request(projects[0], path: "/") == "caddy:on:443", "Restoring a project did not restore its route")
 
         let php: Runtime = programs.has(.php84) ? .php84 : .php
         let port = try ephemeralLoopbackPort()
@@ -309,8 +313,8 @@ struct Smoke {
         let dedicated = try engine.view(projects[0].id)
         try require(dedicated.running && !dedicated.project.routed && dedicated.project.configuration.php == php,
                     "Editing a running project did not apply dedicated routing and the PHP runtime")
-        try require(try request(dedicated.project, path: "/") == "caddy:on", "Dedicated HTTPS did not serve PHP")
-        try require(try request(projects[2], path: "/") == "httpd:on", "Changing a route interrupted another project")
+        try require(try request(dedicated.project, path: "/") == "caddy:on:\(port)", "Dedicated HTTPS did not serve PHP")
+        try require(try request(projects[2], path: "/") == "httpd:on:443", "Changing a route interrupted another project")
         completed = true
         print("PASS shared and dedicated HTTPS, Caddy/Nginx/Apache PHP, private files and live route updates")
     }
