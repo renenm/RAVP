@@ -1,0 +1,235 @@
+import Foundation
+
+protocol Credentials {
+    func read(_ project: UUID, _ account: String) throws -> String?
+    func write(_ value: String, _ project: UUID, _ account: String) throws
+    func remove(_ project: UUID, _ account: String) throws
+}
+
+extension Passwords: Credentials {}
+
+struct Database {
+    let programs: Programs
+    let secrets: any Credentials
+    let project: Project
+    let paths: ProjectPaths
+
+    private var admin: String { "ravp_admin" }
+    private var server: String { "\(programs.mariadb)/bin/mariadbd" }
+
+    func password() throws -> String {
+        if let password = try secrets.read(project.id, "login") { return password }
+        throw Failure("The database credential is missing from Keychain.")
+    }
+
+    private func administratorPassword() throws -> String {
+        if let password = try secrets.read(project.id, "admin") { return password }
+        throw Failure("The database management credential is missing from Keychain.")
+    }
+
+    func start() throws -> Process {
+        guard let settings = project.database else { throw Failure("This project has no database.") }
+        guard programs.installed["mariadb"] == true else { throw Failure("Install the MariaDB runtime first.") }
+        guard paths.dbSocket.path.utf8.count < 104 else {
+            throw Failure("The database socket path is too long for macOS.")
+        }
+        if !FileManager.default.fileExists(atPath: paths.dbData.path) {
+            try initialize(settings)
+        }
+        let process = try launch(data: paths.dbData)
+        do {
+            try ready(process, user: admin, password: administratorPassword())
+            return process
+        } catch {
+            Command.stop(process)
+            throw error
+        }
+    }
+
+    private func launch(data: URL) throws -> Process {
+        try Command.launch(server, [
+            "--no-defaults", "--basedir=\(programs.mariadb)", "--datadir=\(data.path)", "--socket=\(paths.dbSocket.path)",
+            "--pid-file=\(paths.dbPid.path)", "--skip-networking", "--skip-log-bin", "--skip-general-log"
+        ], log: paths.databaseLog)
+    }
+
+    private func ready(_ process: Process, user: String, password: String) throws {
+        try Command.wait(for: process, message: "MariaDB did not become ready. See the project’s runtime logs.") {
+            guard FileManager.default.fileExists(atPath: paths.dbSocket.path) else { return false }
+            return (try? query("SELECT 1;", user: user, password: password)) != nil
+        }
+    }
+
+    private func initialize(_ settings: DatabaseSettings) throws {
+        let working = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: working) }
+        let staged = working.appendingPathComponent("mariadb")
+        let managementPassword = UUID().uuidString + UUID().uuidString
+        let appPassword = DatabaseSettings.initialPassword
+        try Command.run("\(programs.mariadb)/bin/mariadb-install-db", [
+            "--no-defaults", "--basedir=\(programs.mariadb)", "--datadir=\(staged.path)",
+            "--auth-root-authentication-method=normal", "--skip-test-db",
+            "--skip-networking"
+        ], timeout: 90, failure: "MariaDB could not initialize the project’s data directory.")
+
+        let process = try launch(data: staged)
+        do {
+            try ready(process, user: "root", password: "")
+            try query("""
+                CREATE USER \(account(admin)) IDENTIFIED BY \(literal(managementPassword));
+                GRANT ALL PRIVILEGES ON *.* TO \(account(admin)) WITH GRANT OPTION;
+                """, user: "root", password: "")
+            try query("""
+                DROP USER IF EXISTS 'root'@'localhost', 'root'@'127.0.0.1', 'root'@'::1';
+                CREATE DATABASE `\(settings.name)` CHARACTER SET utf8mb4;
+                \(create(settings, password: appPassword))
+                """, user: admin, password: managementPassword)
+            try query("SELECT 1;", user: settings.user, password: appPassword, database: settings.name)
+            try secrets.write(managementPassword, project.id, "admin")
+            try secrets.write(appPassword, project.id, "login")
+            Command.stop(process)
+            try FileManager.default.moveItem(at: staged, to: paths.dbData)
+        } catch {
+            Command.stop(process)
+            try? secrets.remove(project.id, "login")
+            try? secrets.remove(project.id, "admin")
+            throw error
+        }
+    }
+
+    func change(from current: DatabaseSettings, to next: DatabaseSettings, password: String?, save: (String) throws -> Void) throws {
+        try next.validate()
+        guard next.user != admin else { throw Failure("This login name is reserved by RAVP.") }
+        let originalPassword = try self.password()
+        let newPassword = password ?? originalPassword
+        try DatabaseSettings.validatePassword(newPassword)
+        let managementPassword = try administratorPassword()
+        let moved = current.name != next.name
+        let renamed = current.user != next.user
+        if !moved && !renamed && originalPassword == newPassword { return }
+
+        var createdDatabase = false
+        var createdUser = false
+        var grantedNewDatabase = false
+        var changedPassword = false
+        var lockedOldUser = false
+        var revokedOldGrant = false
+        do {
+            if moved {
+                try query("CREATE DATABASE `\(next.name)` CHARACTER SET utf8mb4;", user: admin, password: managementPassword)
+                createdDatabase = true
+                try copy(from: current.name, to: next.name, adminPassword: managementPassword)
+            }
+            if renamed {
+                try query("CREATE USER \(account(next.user)) IDENTIFIED BY \(literal(newPassword));",
+                          user: admin, password: managementPassword)
+                createdUser = true
+                try query(grant(next), user: admin, password: managementPassword)
+            } else {
+                if moved {
+                    try query(grant(next), user: admin, password: managementPassword)
+                    grantedNewDatabase = true
+                }
+                if originalPassword != newPassword {
+                    try setPassword(newPassword, user: next.user, adminPassword: managementPassword)
+                    changedPassword = true
+                }
+            }
+            try query("SELECT 1;", user: next.user, password: newPassword, database: next.name)
+            if renamed {
+                try query("ALTER USER \(account(current.user)) ACCOUNT LOCK;", user: admin, password: managementPassword)
+                lockedOldUser = true
+            } else if moved {
+                try query(revoke(current), user: admin, password: managementPassword)
+                revokedOldGrant = true
+            }
+            try save(newPassword)
+        } catch {
+            do {
+                if lockedOldUser {
+                    try query("ALTER USER \(account(current.user)) ACCOUNT UNLOCK;", user: admin, password: managementPassword)
+                }
+                if revokedOldGrant { try query(grant(current), user: admin, password: managementPassword) }
+                if createdUser {
+                    try query("DROP USER \(account(next.user));", user: admin, password: managementPassword)
+                }
+                if changedPassword { try setPassword(originalPassword, user: current.user, adminPassword: managementPassword) }
+                if grantedNewDatabase { try query(revoke(next), user: admin, password: managementPassword) }
+                if createdDatabase {
+                    try query("DROP DATABASE `\(next.name)`;", user: admin, password: managementPassword)
+                }
+            } catch {
+                throw Failure("Database settings could not be rolled back completely. The original schema has been retained.")
+            }
+            throw error
+        }
+        if renamed {
+            // The account is already locked. Delete it if possible so names can be reused.
+            try? query("DROP USER \(account(current.user));", user: admin, password: managementPassword)
+        }
+    }
+
+    private func setPassword(_ password: String, user: String, adminPassword: String) throws {
+        try query("ALTER USER \(account(user)) IDENTIFIED BY \(literal(password));", user: admin, password: adminPassword)
+    }
+
+    private func create(_ settings: DatabaseSettings, password: String) -> String {
+        "CREATE USER \(account(settings.user)) IDENTIFIED BY \(literal(password)); " + grant(settings)
+    }
+
+    private func account(_ user: String) -> String { "'\(user)'@'localhost'" }
+    private func literal(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "''") + "'" }
+
+    private func grant(_ settings: DatabaseSettings) -> String {
+        "GRANT ALL PRIVILEGES ON `\(settings.name.replacingOccurrences(of: "_", with: "\\_"))`.* TO \(account(settings.user));"
+    }
+
+    private func revoke(_ settings: DatabaseSettings) -> String {
+        "REVOKE ALL PRIVILEGES ON `\(settings.name.replacingOccurrences(of: "_", with: "\\_"))`.* FROM \(account(settings.user));"
+    }
+
+    private func privateDirectory() throws -> URL {
+        let working = paths.root.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: working, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return working
+    }
+
+    func query(_ statement: String, user: String, password: String, database: String? = nil, output: FileHandle? = nil) throws {
+        try withClient(user: user, password: password) { working, options in
+            let sql = working.appendingPathComponent("query")
+            try writePrivate("SET SESSION sql_mode=CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'NO_BACKSLASH_ESCAPES');\n" + statement, to: sql)
+            let input = try FileHandle(forReadingFrom: sql)
+            try FileManager.default.removeItem(at: sql)
+            defer { try? input.close() }
+            try Command.run("\(programs.mariadb)/bin/mariadb", options + (database.map { [$0] } ?? []),
+                            input: input, output: output, failure: "MariaDB rejected the operation.")
+        }
+    }
+
+    private func copy(from current: String, to next: String, adminPassword: String) throws {
+        try withClient(user: admin, password: adminPassword) { working, options in
+            let dump = working.appendingPathComponent("dump")
+            try writePrivate("", to: dump)
+            let output = try FileHandle(forWritingTo: dump)
+            defer { try? output.close() }
+            try Command.run("\(programs.mariadb)/bin/mariadb-dump",
+                            options + ["--single-transaction", "--hex-blob", "--routines", "--events", current],
+                            timeout: 180, output: output, failure: "MariaDB could not back up the original schema.")
+            let input = try FileHandle(forReadingFrom: dump)
+            defer { try? input.close() }
+            try Command.run("\(programs.mariadb)/bin/mariadb", options + [next],
+                            timeout: 180, input: input, failure: "MariaDB could not restore the schema under the new name.")
+        }
+    }
+
+    private func withClient<T>(user: String, password: String, run: (URL, [String]) throws -> T) throws -> T {
+        let working = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: working) }
+        let config = working.appendingPathComponent("client.cnf")
+        let escaped = password.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        try writePrivate("[client]\npassword=\"\(escaped)\"\n", to: config)
+        return try run(working, ["--defaults-file=\(config.path)", "--protocol=socket", "--socket=\(paths.dbSocket.path)",
+                                 "--user=\(user)", "--default-character-set=utf8mb4"])
+    }
+}

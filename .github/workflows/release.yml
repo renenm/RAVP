@@ -1,0 +1,101 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package Apple Silicon release
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check release tag
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+      - run: npm ci --no-audit --no-fund
+      - name: Configure Developer ID signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE" && -z "$APPLE_API_KEY" && -z "$APPLE_SIGN_IDENTITY" ]]; then
+            echo "Creating an ad hoc signed build without notarization."
+            exit 0
+          fi
+          : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_SIGN_IDENTITY:?}"
+          : "${APPLE_API_KEY:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
+          umask 077
+          keychain="$RUNNER_TEMP/ravp-signing.keychain-db"
+          pass="$(openssl rand -hex 32)"
+          echo "::add-mask::$pass"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/ravp-signing.p12"
+          printf '%s' "$APPLE_API_KEY" | base64 --decode > "$RUNNER_TEMP/ravp-notary.p8"
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 1800 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$RUNNER_TEMP/ravp-signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          {
+            echo "RAVP_SIGN_IDENTITY=$APPLE_SIGN_IDENTITY"
+            echo "RAVP_NOTARY_KEY_PATH=$RUNNER_TEMP/ravp-notary.p8"
+            echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+          } >> "$GITHUB_ENV"
+      - name: Build and verify packages
+        run: |
+          npm run release:local
+          if [[ -n "${RAVP_NOTARY_KEY_PATH:-}" ]]; then
+            echo 'Developer ID signed and notarized.' > release/BUILD-STATUS.txt
+          else
+            echo 'Ad hoc signed. This build has no Apple notarization.' > release/BUILD-STATUS.txt
+          fi
+      - name: Remove signing files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/ravp-signing.p12" "$RUNNER_TEMP/ravp-notary.p8"
+          if [[ -f "$RUNNER_TEMP/ravp-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/ravp-signing.keychain-db"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RAVP-release-macos-arm64
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Prepare GitHub release draft
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c80983 # v4.3.0
+        with:
+          name: RAVP-release-macos-arm64
+          path: release
+      - name: Prepare draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "RAVP $GITHUB_REF_NAME" --notes-file release/BUILD-STATUS.txt \
+            release/*.dmg release/*.zip release/*.sha256
