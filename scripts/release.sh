@@ -4,10 +4,18 @@ cd "$(dirname "$0")/.."
 
 npm test
 npm run app
+npm test -- --bundled
 version="$(node -p 'require("./package.json").version')"
 name="RAVP-${version}-macos-arm64"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/ravp-release.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+mounted=""
+cleanup() {
+  if [[ -n "$mounted" ]]; then
+    hdiutil detach "$mounted" >/dev/null || return
+  fi
+  rm -rf "$stage"
+}
+trap cleanup EXIT
 
 if [[ -n "${APPLE_NOTARY_PROFILE:-}" || -n "${RAVP_NOTARY_KEY_PATH:-}" ]]; then
   [[ -n "${RAVP_SIGN_IDENTITY:-}" ]] || { echo "Notarization requires a Developer ID signing identity." >&2; exit 1; }
@@ -27,11 +35,10 @@ mkdir "$stage/image"
 ditto --norsrc build/RAVP.app "$stage/image/RAVP.app"
 ditto -c -k --keepParent --norsrc "$stage/image/RAVP.app" "$stage/$name.zip"
 unzip -tq "$stage/$name.zip"
-artifacts=("$name.zip")
+tar -cf "$stage/$name-sources.tar" -C build/services source
+artifacts=("$name.zip" "$name-sources.tar")
 if [[ "${1:-}" != "--zip-only" ]]; then
-  hdiutil create -volname RAVP -srcfolder "$stage/image" -format UDZO "$stage/$name-image.dmg" \
-    || { echo "Disk image creation failed. Check Disk Arbitration or use --zip-only." >&2; exit 1; }
-  mv "$stage/$name-image.dmg" "$stage/$name.dmg"
+  bash scripts/build-dmg.sh "$stage/image/RAVP.app" "$stage/$name.dmg"
   if [[ -n "${RAVP_SIGN_IDENTITY:-}" ]]; then
     codesign --sign "$RAVP_SIGN_IDENTITY" "$stage/$name.dmg"
     codesign --verify "$stage/$name.dmg"
@@ -42,6 +49,13 @@ if [[ "${1:-}" != "--zip-only" ]]; then
     xcrun stapler validate "$stage/$name.dmg"
   fi
   hdiutil verify "$stage/$name.dmg"
+  mkdir "$stage/verify"
+  hdiutil attach -readonly -nobrowse -mountpoint "$stage/verify" "$stage/$name.dmg"
+  mounted="$stage/verify"
+  [[ "$(readlink "$mounted/Applications")" == "/Applications" ]]
+  codesign --verify --deep --strict "$mounted/RAVP.app"
+  hdiutil detach "$mounted" >/dev/null
+  mounted=""
   artifacts+=("$name.dmg")
 fi
 (

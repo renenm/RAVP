@@ -1,21 +1,29 @@
 import Foundation
 import Darwin
+import Security
 
 struct Snapshot: Encodable {
     let projects: [ProjectView]
-    let runtimes: [String: Bool]
-    let runtimeChoices: [RuntimeOption]
+    let components: [RuntimeOption]
+    let homebrew: Bool
+    let defaults: ProjectOptions
 }
 
 struct RuntimeOption: Encodable {
     let id: String
     let name: String
     let kind: RuntimeKind
+    let version: String?
+    let installed: Bool
+    let bundled: Bool
 
-    init(_ runtime: Runtime) {
+    init(_ runtime: Runtime, programs: Programs) {
         id = runtime.rawValue
         name = runtime.label
         kind = runtime.kind
+        installed = programs.has(runtime)
+        version = installed ? programs.version(runtime) : nil
+        bundled = programs.isBundled(runtime)
     }
 }
 
@@ -23,6 +31,7 @@ struct ProjectView: Encodable {
     let project: Project
     let address: String
     let running: Bool
+    let trusted: Bool
     let socket: String?
     let logs: String
 }
@@ -66,10 +75,12 @@ final class Engine {
     private let programs: Programs
     private let passwords: any Credentials
     private let router: Router
+    private let updateHosts: ([String]) throws -> Void
     private var running: [UUID: ServiceSet] = [:]
 
     init(root customRoot: URL? = nil, programs: Programs = Programs(), passwords: any Credentials = Passwords(),
-         authorizeStandardPorts: @escaping StandardPorts.Authorize = StandardPorts.authorize) throws {
+         authorizeStandardPorts: @escaping StandardPorts.Authorize = StandardPorts.authorize,
+         updateHosts: @escaping ([String]) throws -> Void = Hosts.synchronize) throws {
         if let customRoot {
             root = customRoot
         } else {
@@ -79,6 +90,7 @@ final class Engine {
         }
         self.programs = programs
         self.passwords = passwords
+        self.updateHosts = updateHosts
         router = Router(root: root.appendingPathComponent("router", isDirectory: true), programs: programs,
                         authorizeStandardPorts: authorizeStandardPorts)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -96,11 +108,13 @@ final class Engine {
         reapStoppedProjects()
         let views = try store.list().map { project in
             let paths = paths(project)
+            let started = running[project.id] != nil
             return ProjectView(project: project, address: project.url.absoluteString,
-                               running: running[project.id] != nil,
+                               running: started, trusted: started && certificateIsTrusted(project),
                                socket: project.database.map { _ in paths.dbSocket.path }, logs: paths.root.path)
         }
-        return Snapshot(projects: views, runtimes: programs.installed, runtimeChoices: Runtime.allCases.map(RuntimeOption.init))
+        return Snapshot(projects: views, components: Runtime.allCases.map { RuntimeOption($0, programs: programs) },
+                        homebrew: programs.hasHomebrew, defaults: .newInstance)
     }
 
     func create(_ draft: ProjectDraft) throws -> UUID {
@@ -111,18 +125,16 @@ final class Engine {
         try FileManager.default.createDirectory(at: paths.root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         do {
-            if let settings = project.database {
+            if project.kind == .wordpress, let settings = project.database {
                 let database = Database(programs: programs, secrets: passwords, project: project, paths: paths)
                 let process = try database.start()
                 defer { Command.stop(process) }
-                if project.kind == .wordpress {
-                    try WordPress(project: project, paths: paths).install(settings: settings, password: database.password()) {
-                        try store.save(project)
-                    }
-                    return project.id
+                try WordPress(project: project, paths: paths).install(settings: settings, password: database.password()) {
+                    try store.save(project)
                 }
+            } else {
+                try store.save(project)
             }
-            try store.save(project)
             return project.id
         } catch {
             try? FileManager.default.removeItem(at: paths.root)
@@ -138,6 +150,7 @@ final class Engine {
         try checkAddress(updated)
         let paths = paths(original)
         let updateAddress = original.kind == .wordpress && original.url != updated.url
+        let updateHostname = original.archived != true && original.managedHostname != updated.managedHostname
         let wasRunning = running[edit.id] != nil
         if wasRunning { try checkRuntimes(updated) }
         try stop(edit.id)
@@ -146,22 +159,25 @@ final class Engine {
             if updateAddress { try WordPress(project: updated, paths: paths).writeAddress() }
             try store.save(updated)
             saved = true
+            if updateHostname && (!wasRunning || updated.managedHostname == nil) { try syncHosts() }
             if wasRunning { try start(edit.id) }
         } catch {
             let editError = error
             do {
                 if saved { try store.save(original) }
                 if updateAddress { try WordPress(project: original, paths: paths).writeAddress() }
+                if saved && updateHostname && (!wasRunning || original.managedHostname == nil) { try syncHosts() }
                 if wasRunning { try start(edit.id) }
             } catch {
-                throw Failure("\(editError.localizedDescription) Restoring the previous project failed: \(error.localizedDescription)")
+                throw Failure("\(editError.localizedDescription) Restoring the previous instance failed: \(error.localizedDescription)")
             }
             throw editError
         }
     }
 
     func archive(_ id: UUID) throws {
-        var item = try project(id)
+        let original = try project(id)
+        var item = original
         let wasRunning = running[id] != nil
         try stop(id)
         item.archived = true
@@ -170,18 +186,30 @@ final class Engine {
             if wasRunning { try? start(id) }
             throw error
         }
+        do {
+            if item.managedHostname != nil { try syncHosts() }
+        } catch {
+            try store.save(original)
+            if wasRunning { try? start(id) }
+            throw error
+        }
     }
 
     func restore(_ id: UUID) throws {
-        var item = try project(id, includeArchived: true)
+        let original = try project(id, includeArchived: true)
+        var item = original
         try checkAddress(item)
         item.archived = nil
         try store.save(item)
+        if item.managedHostname != nil {
+            do { try syncHosts() }
+            catch { try store.save(original); throw error }
+        }
     }
 
-    func syncHosts() throws {
-        let hosts = try store.list().filter { $0.archived != true && $0.configuration.manageHosts && $0.supportsHostsMapping }
-        try Hosts.synchronize(hosts.map(\.host))
+    private func syncHosts() throws {
+        let hosts = try store.list().filter { $0.archived != true }.compactMap(\.managedHostname)
+        try updateHosts(hosts)
     }
 
     func start(_ id: UUID) throws {
@@ -194,7 +222,10 @@ final class Engine {
         let sharesPort = project.configuration.routing == .shared && running.values.contains {
             $0.route?.project.configuration.routing == .shared
         }
-        guard sharesPort || !canConnect(to: project.httpsPort) else { throw Failure("The HTTPS port is already in use.") }
+        guard sharesPort || !canConnect(to: project.httpsPort) else {
+            throw Failure("HTTPS port \(project.httpsPort) is already in use. Stop the other server or choose a custom port in Instance Settings.")
+        }
+        if project.managedHostname != nil { try syncHosts() }
         if project.kind == .wordpress { try WordPress(project: project, paths: paths).writeAddress() }
         var services = ServiceSet()
         do {
@@ -213,6 +244,10 @@ final class Engine {
     private func startWeb(_ project: Project, paths: ProjectPaths, services: inout ServiceSet) throws {
         if project.php {
             try clearSocket(paths.phpSocket)
+            let databaseSettings = project.database == nil ? "" : """
+                php_admin_value[mysqli.default_socket] = \(paths.dbSocket.path)
+                php_admin_value[pdo_mysql.default_socket] = \(paths.dbSocket.path)
+                """
             let config = """
                 [global]
                 daemonize = no
@@ -226,12 +261,14 @@ final class Engine {
                 pm.process_idle_timeout = 10s
                 clear_env = yes
                 catch_workers_output = yes
+                \(databaseSettings)
                 """
             try writePrivate(config, to: paths.phpConfig)
+            let ini = programs.isBundled(project.configuration.php) ? ["-n"] : []
             let php = try Command.launch(programs.executable(project.configuration.php, "sbin/php-fpm"),
-                                         ["-y", paths.phpConfig.path, "-F"], log: paths.phpLog)
+                                         ini + ["-y", paths.phpConfig.path, "-F"], log: paths.phpLog)
             services.php = php
-            try Command.wait(for: php, message: "PHP-FPM did not become ready. See the project’s runtime logs.") {
+            try Command.wait(for: php, message: "\(project.configuration.php.label) did not start. Open the instance logs for details.") {
                 FileManager.default.fileExists(atPath: paths.phpSocket.path)
             }
         }
@@ -251,7 +288,7 @@ final class Engine {
                                        ["run", "--adapter", "caddyfile", "--config", paths.webConfig.path],
                                        log: paths.webLog, environment: caddyEnvironment(project.routed ? router.root : paths.root))
         services.web = caddy
-        try Command.wait(for: caddy, message: "Caddy did not start. Check the HTTPS port and the project’s runtime logs.") {
+        try Command.wait(for: caddy, message: "Local HTTPS did not start. Check the port and the instance logs.") {
             canConnect(to: project.httpsPort)
         }
     }
@@ -286,17 +323,20 @@ final class Engine {
         running.removeAll()
     }
 
-    func install(_ formula: Runtime) throws { try programs.install(formula) }
+    func installLog(_ formula: Runtime) -> URL {
+        root.appendingPathComponent("Install Logs", isDirectory: true).appendingPathComponent("\(formula.rawValue).log")
+    }
+
+    func install(_ formula: Runtime) throws { try programs.install(formula, log: installLog(formula)) }
 
     func changeDatabase(_ edit: DatabaseEdit) throws {
         let original = try project(edit.id)
-        guard let oldSettings = original.database else { throw Failure("This project has no database.") }
+        guard let oldSettings = original.database else { throw Failure("This instance has no database.") }
         let paths = paths(original)
         let database = Database(programs: programs, secrets: passwords, project: original, paths: paths)
         let next = DatabaseSettings(name: edit.name, user: edit.user)
         try next.validate()
         if let password = edit.password { try DatabaseSettings.validatePassword(password) }
-        let oldPassword = try database.password()
         var updated = original
         updated.database = next
         let wasRunning = running[edit.id] != nil
@@ -305,6 +345,7 @@ final class Engine {
         do {
             let process = try database.start()
             defer { Command.stop(process) }
+            let oldPassword = try database.password()
             try database.change(from: oldSettings, to: next, password: edit.password) { newPassword in
                 let wordpress = WordPress(project: original, paths: paths)
                 do {
@@ -321,7 +362,7 @@ final class Engine {
         if wasRunning {
             do { try start(edit.id) } catch {
                 if let changeError { throw changeError }
-                throw Failure("Database settings were saved, but the project could not restart. \(error.localizedDescription)")
+                throw Failure("Database credentials were saved. Restarting the instance failed. \(error.localizedDescription)")
             }
         }
         if let changeError { throw changeError }
@@ -329,7 +370,7 @@ final class Engine {
 
     func view(_ id: UUID) throws -> ProjectView {
         guard let view = try snapshot().projects.first(where: { $0.project.id == id }) else {
-            throw Failure("The project no longer exists.")
+            throw Failure("The instance no longer exists.")
         }
         return view
     }
@@ -337,19 +378,39 @@ final class Engine {
     func trust(_ id: UUID) throws {
         let project = try project(id)
         reapStoppedProjects()
-        guard running[id] != nil else { throw Failure("Start the project to generate its certificate.") }
-        let root = project.routed ? router.root : paths(project).root
-        let certificate = root.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
+        guard running[id] != nil else { throw Failure("Start the instance to generate its certificate.") }
+        let certificate = certificateURL(project)
         guard FileManager.default.fileExists(atPath: certificate.path) else {
-            throw Failure("The project’s local CA certificate is unavailable.")
+            throw Failure("The local HTTPS certificate is unavailable. Restart this instance to create it.")
         }
         try Command.run("/usr/bin/security", ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", certificate.path],
-                        timeout: 120, failure: "macOS did not add this project’s CA to your user trust settings.")
+                        timeout: 120, failure: "macOS did not trust the RAVP certificate. Choose Open in Browser to try again.")
+    }
+
+    private func certificateURL(_ project: Project) -> URL {
+        let root = project.routed ? router.root : paths(project).root
+        return root.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
+    }
+
+    private func certificateIsTrusted(_ project: Project) -> Bool {
+        guard let pem = try? String(contentsOf: certificateURL(project), encoding: .utf8),
+              let der = Data(base64Encoded: pem.split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("-----") }.joined()),
+              let certificate = SecCertificateCreateWithData(nil, der as CFData) else { return false }
+        return [SecTrustSettingsDomain.user, .admin].contains { domain in
+            var settings: CFArray?
+            guard SecTrustSettingsCopyTrustSettings(certificate, domain, &settings) == errSecSuccess else { return false }
+            let entries = settings as? [[String: Any]] ?? []
+            return entries.isEmpty || entries.contains { entry in
+                let result = entry[kSecTrustSettingsResult as String] as? UInt32 ?? SecTrustSettingsResult.trustRoot.rawValue
+                return result == SecTrustSettingsResult.trustRoot.rawValue || result == SecTrustSettingsResult.trustAsRoot.rawValue
+            }
+        }
     }
 
     private func project(_ id: UUID, includeArchived: Bool = false) throws -> Project {
         guard let result = try store.list().first(where: { $0.id == id && (includeArchived || $0.archived != true) }) else {
-            throw Failure("The project no longer exists in the active workspace.")
+            throw Failure("This instance is no longer in the sidebar.")
         }
         return result
     }
@@ -361,17 +422,22 @@ final class Engine {
 
     private func checkRuntimes(_ project: Project) throws {
         let options = project.configuration
-        let needed = Set([.caddy, options.web] + (project.php ? [options.php] : []) + (project.database == nil ? [] : [options.database]))
+        guard programs.has(.caddy) else { throw Failure("The local HTTPS service is missing. Reinstall RAVP.") }
+        let needed = Set([options.web] + (project.php ? [options.php] : []) + (project.database == nil ? [] : [options.database]))
         for runtime in Runtime.allCases where needed.contains(runtime) && !programs.has(runtime) {
-            throw Failure("Install \(runtime.label) before starting or creating this project.")
+            let action = programs.isBundled(runtime) ? "Reinstall RAVP to restore it." : "Install it in Settings → Components."
+            throw Failure("\(runtime.label) is unavailable. \(action)")
         }
     }
 
     private func checkAddress(_ project: Project) throws {
         for other in try store.list() where other.id != project.id && other.archived != true {
+            guard other.host != project.host else {
+                throw Failure("The hostname \(project.host) is already used by “\(other.name)”. Choose another hostname.")
+            }
             let bothShared = project.configuration.routing == .shared && other.configuration.routing == .shared
-            guard other.host != project.host, bothShared || other.httpsPort != project.httpsPort else {
-                throw Failure("A project already uses this hostname or HTTPS port.")
+            guard bothShared || other.httpsPort != project.httpsPort else {
+                throw Failure("HTTPS port \(project.httpsPort) is already used by “\(other.name)”. Choose another port.")
             }
         }
     }

@@ -1,420 +1,376 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import icon from './assets/ravp.png';
+import { InstanceForm } from './instance-form';
+import { Settings, type Installation, type SettingsPane } from './settings';
+import { bridge, componentLabel, defaultOptions, errorMessage, fromFolder, invoke, legacyOptions,
+  type Component, type DatabaseEdit, type Draft, type Instance, type InstanceView, type Snapshot, type Theme } from './model';
+import { CopyButton, Dialog, Feedback, Field, Symbol } from './ui';
 import './style.scss';
 
-type Profile = 'existing' | 'staticSite' | 'wordpress';
-type RuntimeKind = 'web' | 'php' | 'database';
-type Runtime = { id: string; name: string; kind: RuntimeKind };
-type ProjectOptions = {
-  web: string;
-  php: string;
-  database: string;
-  routing: 'shared' | 'direct';
-  manageHosts: boolean;
-};
-type Project = {
-  id: string;
-  name: string;
-  folder: string;
-  host: string;
-  port: number;
-  kind: Profile;
-  php: boolean;
-  database?: { name: string; user: string };
-  options?: ProjectOptions;
-  archived?: boolean;
-};
-type ProjectView = { project: Project; address: string; running: boolean; socket?: string; logs: string };
-type Snapshot = { projects: ProjectView[]; runtimes: Record<string, boolean>; runtimeChoices: Runtime[] };
-type Draft = Omit<Project, 'id' | 'database' | 'options' | 'archived'> & { options: ProjectOptions };
-
-declare global {
-  interface Window {
-    webkit?: { messageHandlers: { ravp?: { postMessage(message: unknown): Promise<unknown> } } };
-  }
-}
-
-const nativeBridge = window.webkit?.messageHandlers.ravp;
-const empty: Snapshot = { projects: [], runtimes: {}, runtimeChoices: [] };
-const runtimeGroups: Record<RuntimeKind, string> = { web: 'Web servers', php: 'PHP', database: 'Databases' };
-const kindNames = { existing: 'Existing project', staticSite: 'Static site', wordpress: 'WordPress' };
-const legacyOptions: ProjectOptions = { web: 'caddy', php: 'php', database: 'mariadb', routing: 'direct', manageHosts: false };
-
-function needsHostsEntry(host: string) {
-  return host.includes('.') && !host.endsWith('.localhost');
-}
-
-function managedHost(project: Project | Draft | undefined) {
-  const host = project?.host.trim().toLowerCase();
-  return project?.options?.manageHosts && host && needsHostsEntry(host) ? host : undefined;
-}
-
-function invoke<T>(method: string, data?: object): Promise<T> {
-  if (!nativeBridge) return Promise.reject(new Error('Run the RAVP macOS app to manage local services.'));
-  return nativeBridge.postMessage({ method, data: data ?? {} }) as Promise<T>;
-}
+const empty: Snapshot = { projects: [], components: [], homebrew: false, defaults: defaultOptions };
+const startMessage = 'Starting instance… Approve the macOS prompt if it appears.';
+type Action = 'start' | 'stop' | 'trust' | 'open' | 'logs' | 'showFolder' | 'archive' | 'restore';
+type Editor = { draft: Draft; id?: string };
 
 function App() {
   const [snapshot, setSnapshot] = useState(empty);
-  const [page, setPage] = useState<'projects' | 'runtimes' | 'archived'>('projects');
+  const [loaded, setLoaded] = useState(!bridge);
+  const [theme, setTheme] = useState<Theme>('system');
   const [selected, setSelected] = useState('');
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [editing, setEditing] = useState<string | null>(null);
+  const [showArchive, setShowArchive] = useState(false);
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const [settings, setSettings] = useState<SettingsPane | null>(null);
+  const [installation, setInstallation] = useState<Installation | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const projects = snapshot.projects.filter(({ project }) => !project.archived);
+  const pending = useRef(false);
+  const instances = snapshot.projects.filter(({ project }) => !project.archived);
   const archived = snapshot.projects.filter(({ project }) => project.archived);
-  const active = projects.find(({ project }) => project.id === selected) ?? projects[0];
-  const original = snapshot.projects.find(({ project }) => project.id === editing)?.project;
-  const runtimeName = (id: string) => snapshot.runtimeChoices.find((runtime) => runtime.id === id)?.name ?? id;
+  const active = instances.find(({ project }) => project.id === selected) ?? instances[0];
+  const editing = snapshot.projects.find(({ project }) => project.id === editor?.id)?.project;
+
+  function nameOf(id: string) {
+    const item = snapshot.components.find((component) => component.id === id);
+    if (!item) return id;
+    return componentLabel(item) + (item.installed ? '' : ' · Not installed');
+  }
 
   useEffect(() => {
-    if (!nativeBridge || busy) return;
-    let valid = true;
+    if (!bridge || busy) return;
+    let mounted = true;
     let refreshing = false;
-    const refresh = async () => {
-      if (document.hidden || refreshing) return;
+    async function refresh() {
+      if (document.hidden || refreshing || pending.current) return;
       refreshing = true;
       try {
         const result = await invoke<Snapshot>('snapshot');
-        if (valid) setSnapshot(result);
-      } catch (event) {
-        if (valid) setError(String(event));
-      } finally {
-        refreshing = false;
-      }
-    };
+        if (mounted && !pending.current) {
+          setSnapshot(result);
+          setLoaded(true);
+        }
+      } catch (reason) {
+        if (mounted) setError(errorMessage(reason));
+      } finally { refreshing = false; }
+    }
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
-    return () => { valid = false; window.clearInterval(timer); };
+    const interval = window.setInterval(() => void refresh(), 5000);
+    return () => { mounted = false; window.clearInterval(interval); };
   }, [busy]);
 
-  async function perform<T>(label: string, operation: () => Promise<T>, result: (value: T) => void | Promise<void>) {
-    setBusy(label);
-    setError('');
-    setNotice('');
-    try {
-      await result(await operation());
-    } catch (event) {
-      setError(event instanceof Error ? event.message : String(event));
-    } finally {
-      setBusy('');
+  useEffect(() => {
+    if (bridge) {
+      void invoke<Theme>('appearance').then(setTheme, (reason: unknown) => setError(errorMessage(reason)));
+    } else {
+      const saved = window.localStorage.getItem('ravp-theme');
+      if (saved === 'dark' || saved === 'light') setTheme(saved);
     }
+  }, []);
+
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+
+  async function changeTheme(value: Theme) {
+    try {
+      if (bridge) setTheme(await invoke<Theme>('appearance', { value }));
+      else {
+        window.localStorage.setItem('ravp-theme', value);
+        setTheme(value);
+      }
+    } catch (reason) { setError(errorMessage(reason)); }
   }
 
-  function action(method: string, label: string, id: string, success?: string) {
-    void perform(label, () => invoke<Snapshot>(method, { id }), (result) => {
-      setSnapshot(result);
-      if (success) setNotice(success);
+  async function perform(label: string, operation: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
+    setError('');
+    setNotice('');
+    setBusy(label);
+    try { await operation(); }
+    catch (reason) { setError(errorMessage(reason)); }
+    finally { pending.current = false; setBusy(''); }
+  }
+
+  function chooseInstance(id: string) {
+    setSelected(id);
+    setShowArchive(false);
+    setError('');
+    setNotice('');
+  }
+
+  function newInstance() {
+    if (!loaded || settings || editor) return;
+    void perform('Choosing a folder…', async () => {
+      const folder = await invoke<string>('pickFolder');
+      if (folder) setEditor({ draft: fromFolder(folder, snapshot) });
     });
   }
 
-  function newProject() {
-    const ports = new Set(projects.map(({ project }) => project.port));
-    let port = 8443;
-    while (ports.has(port)) port += 1;
+  const menuNewInstance = useEffectEvent(newInstance);
+  useEffect(() => {
+    function menuSettings() { setSettings((current) => current ?? 'appearance'); }
+    function menuCreate() { menuNewInstance(); }
+    window.addEventListener('ravp:settings', menuSettings);
+    window.addEventListener('ravp:new-instance', menuCreate);
+    return () => {
+      window.removeEventListener('ravp:settings', menuSettings);
+      window.removeEventListener('ravp:new-instance', menuCreate);
+    };
+  }, []);
+
+  function editInstance(instance: Instance) {
+    const { name, folder, host, port, kind, php, options } = instance;
     setError('');
     setNotice('');
-    setEditing(null);
-    setDraft({ name: '', folder: '', host: '', port, kind: 'existing', php: false,
-      options: { ...legacyOptions, routing: 'shared', manageHosts: true } });
-    setPage('projects');
+    setEditor({ id: instance.id, draft: { name, folder, host, port, kind, php, options: { ...(options ?? legacyOptions), manageHosts: true } } });
   }
 
-  function editProject(project: Project) {
-    const { name, folder, host, port, kind, php, options } = project;
-    setEditing(project.id);
-    setDraft({ name, folder, host, port, kind, php, options: options ?? legacyOptions });
-    setNotice('');
+  function closeEditor() {
+    if (busy) return;
+    setEditor(null);
     setError('');
-    setPage('projects');
   }
 
-  function closeForm() {
-    setDraft(null);
-    setEditing(null);
-    setPage(original?.archived ? 'archived' : 'projects');
-  }
-
-  async function syncAfterSave() {
-    setBusy('Syncing local hosts');
-    setSnapshot(await invoke<Snapshot>('syncHosts'));
-  }
-
-  function saveProject(current: Draft) {
-    const sync = !original?.archived && managedHost(current) !== managedHost(original);
-    void perform(editing ? 'Saving project' : 'Creating project', async () => {
-      if (!editing) return invoke<{ id: string; snapshot: Snapshot }>('create', current);
-      const result = await invoke<Snapshot>('editProject', { id: editing, draft: current });
-      return { id: editing, snapshot: result };
-    }, async (result) => {
-      setSnapshot(result.snapshot);
-      setSelected(result.id);
-      setNotice(editing ? 'Project updated.' : 'Project created.');
-      closeForm();
-      if (sync) await syncAfterSave();
+  function changeFolder(current: Editor) {
+    void perform('Choosing a folder…', async () => {
+      const folder = await invoke<string>('pickFolder', { folder: current.draft.folder });
+      if (folder && folder !== current.draft.folder) {
+        const suggestion = fromFolder(folder, snapshot);
+        setEditor({ ...current, draft: { ...current.draft, folder,
+          name: current.id ? current.draft.name : suggestion.name,
+          host: current.id ? current.draft.host : suggestion.host } });
+      }
     });
   }
 
-  function archiveOrRestore(project: Project, restore: boolean) {
-    const method = restore ? 'restore' : 'archive';
-    void perform(restore ? 'Restoring project' : 'Archiving project', () => invoke<Snapshot>(method, { id: project.id }),
-      async (result) => {
+  function save(current: Editor) {
+    void perform(current.id ? 'Saving changes…' : current.draft.kind === 'wordpress' ? 'Installing WordPress…' : 'Adding instance…', async () => {
+      if (current.id) {
+        setSnapshot(await invoke<Snapshot>('editProject', { id: current.id, draft: current.draft }));
+        setEditor(null);
+        return;
+      }
+      const created = await invoke<{ id: string; snapshot: Snapshot }>('create', current.draft);
+      setSnapshot(created.snapshot);
+      chooseInstance(created.id);
+      setEditor(null);
+      setBusy(startMessage);
+      setSnapshot(await invoke<Snapshot>('start', { id: created.id }));
+    });
+  }
+
+  function action(method: Action, id: string) {
+    const labels: Record<Action, string> = {
+      start: startMessage, stop: 'Stopping instance…', trust: 'Waiting for macOS certificate approval…', open: 'Opening browser…',
+      logs: 'Opening logs…', showFolder: 'Showing folder…', archive: 'Archiving instance…', restore: 'Restoring instance…',
+    };
+    void perform(labels[method], async () => {
+      setSnapshot(await invoke<Snapshot>(method, { id }));
+      if (method === 'trust') setSnapshot(await invoke<Snapshot>('open', { id }));
+      if (method === 'restore') chooseInstance(id);
+      if (method === 'archive') setNotice('Instance moved to Archive.');
+    });
+  }
+
+  function changeDatabase(data: DatabaseEdit, onSave: () => void) {
+    void perform('Saving database credentials…', async () => {
+      setSnapshot(await invoke<Snapshot>('changeDatabase', data));
+      onSave();
+    });
+  }
+
+  function install(item: Component) {
+    void perform(`Installing ${componentLabel(item)}…`, async () => {
+      setInstallation({ id: item.id, busy: true });
+      try {
+        const result = await invoke<Snapshot>('install', { formula: item.id });
         setSnapshot(result);
-        setNotice(restore ? 'Project restored.' : 'Project archived.');
-        if (restore) {
-          setSelected(project.id);
-          setPage('projects');
-        }
-        if (managedHost(project)) await syncAfterSave();
-      });
-  }
-
-  function syncHosts() {
-    void perform('Syncing local hosts', () => invoke<Snapshot>('syncHosts'), (result) => {
-      setSnapshot(result);
-      setNotice('Local hosts are up to date.');
+        const installed = result.components.find(({ id }) => id === item.id);
+        setInstallation({ id: item.id, busy: false, notice: `${componentLabel(installed ?? item)} installed.` });
+      } catch (reason) {
+        setInstallation({ id: item.id, busy: false, error: errorMessage(reason) });
+      }
     });
   }
 
   return <div className="shell">
     <aside className="sidebar">
-      <div className="brand"><span className="mark" aria-hidden="true">R</span><strong>RAVP</strong></div>
-      <nav aria-label="Workspace">
-        <button className={page === 'projects' ? 'nav selected' : 'nav'} onClick={() => { setPage('projects'); }}>Projects</button>
-        <button className={page === 'runtimes' ? 'nav selected' : 'nav'} onClick={() => setPage('runtimes')}>Runtimes</button>
-        {archived.length > 0 && <button className={page === 'archived' ? 'nav selected' : 'nav'} onClick={() => setPage('archived')}>Archive</button>}
+      <div className="brand"><img src={icon} width="36" height="36" alt="" /><strong>RAVP</strong></div>
+      <div className="sidebar-heading">
+        <h2>Server Instances</h2>
+        <button className="ghost icon-button" title="New Server Instance (⌘N)" aria-label="New Server Instance" disabled={!!busy || !loaded}
+          onClick={newInstance}><Symbol name="plus" /></button>
+      </div>
+      <nav className="instances" aria-label="Server instances">
+        {instances.map(({ project, running }) => <button key={project.id} type="button" className="instance-nav"
+          aria-current={!showArchive && project.id === active?.project.id ? 'true' : undefined}
+          disabled={!!busy} onClick={() => chooseInstance(project.id)}>
+          <span className="nav-icon"><Symbol name="server" /></span>
+          <span className="instance-nav-text"><strong>{project.name}</strong><small>{project.host}</small></span>
+          <span className={`status-dot ${running ? 'running' : ''}`} role="img" aria-label={running ? 'Running' : 'Stopped'} />
+        </button>)}
       </nav>
-      {projects.length > 0 && <div className="project-list">
-        <div className="list-heading">Local projects</div>
-        {projects.map(({ project, running }) =>
-          <button key={project.id} className={page === 'projects' && !draft && active?.project.id === project.id ? 'nav selected' : 'nav'}
-            onClick={() => { setSelected(project.id); setDraft(null); setEditing(null); setPage('projects'); setNotice(''); setError(''); }}>
-            <span className={running ? 'dot running' : 'dot'} />{project.name}
-          </button>)}
-      </div>}
-      <div className="platform">macOS · Apple Silicon</div>
+      <div className="sidebar-footer">
+        {archived.length > 0 && <button className="sidebar-action" aria-current={showArchive ? 'true' : undefined} disabled={!!busy}
+          onClick={() => { setShowArchive(true); setError(''); setNotice(''); }}><Symbol name="archive" />Archive</button>}
+        <button className="sidebar-action" title="Settings (⌘,)" onClick={() => setSettings('appearance')}>
+          <Symbol name="settings" />Settings<span className="shortcut" aria-hidden="true">⌘,</span>
+        </button>
+      </div>
     </aside>
 
-    <main>
-      <header className="toolbar">
-        <span>Workspace</span>
-        <div className="actions">
-          {nativeBridge && <button disabled={!!busy} onClick={syncHosts}>Sync local hosts</button>}
-          <button className="primary" onClick={newProject} disabled={!!busy}>+ New project</button>
-        </div>
-      </header>
-      <div className="content">
-        {error && <div role="alert" className="banner error">{error}</div>}
-        {busy && <div role="status" className="banner">{busy}…</div>}
-        {notice && <div role="status" className="banner">{notice}</div>}
-        {!nativeBridge && <div className="banner">Open the RAVP macOS app to manage local services.</div>}
-
-        {page === 'runtimes' ? <>
-          <h1>Runtimes</h1>
-          <p>Install services through Apple Silicon Homebrew.</p>
-          {!snapshot.runtimes.brew && <div className="banner">Homebrew is required at <code>/opt/homebrew</code>.</div>}
-          {Object.entries(runtimeGroups).map(([kind, label]) => <section key={kind} className="runtime-group">
-            <h2>{label}</h2>
-            <div className="card">
-              {snapshot.runtimeChoices.filter((runtime) => runtime.kind === kind).map((runtime) =>
-                <div className="runtime" key={runtime.id}>
-                  <div><strong>{runtime.name}</strong><p><code>{runtime.id}</code></p></div>
-                  <button disabled={!!busy || !snapshot.runtimes.brew || snapshot.runtimes[runtime.id]}
-                    onClick={() => void perform('Installing ' + runtime.name,
-                      () => invoke<Snapshot>('install', { formula: runtime.id }), setSnapshot)}>
-                    {snapshot.runtimes[runtime.id] ? 'Installed' : 'Install'}
-                  </button>
-                </div>)}
-            </div>
-          </section>)}
-          {draft && <button className="return-to-project" onClick={() => setPage('projects')}>Back to project settings</button>}
-        </> : page === 'archived' ? <>
-          <h1>Archive</h1>
-          <div className="card">
-            {archived.map(({ project, address }) => <div className="runtime" key={project.id}>
-              <div><strong>{project.name}</strong><p><code>{address}</code></p></div>
-              <div className="actions">
-                <button disabled={!!busy} onClick={() => editProject(project)}>Edit project</button>
-                <button disabled={!!busy} onClick={() => archiveOrRestore(project, true)}>Restore</button>
-              </div>
-            </div>)}
-          </div>
-        </> : draft ? <ProjectForm draft={draft} setDraft={setDraft} busy={!!busy} editing={!!editing}
-          snapshot={snapshot} cancel={closeForm}
-          install={() => setPage('runtimes')}
-          pick={() => void perform('Selecting folder', () => invoke<string>('pickFolder'), (folder) => {
-            if (folder) setDraft({ ...draft, folder });
-          })}
-          submit={() => saveProject(draft)} />
-          : active ? <ProjectDetails key={active.project.id} item={active} busy={!!busy} action={action} runtimeName={runtimeName}
-              editProject={() => editProject(active.project)} archive={() => archiveOrRestore(active.project, false)} change={(data, done) =>
-              void perform('Saving database settings', () => invoke<Snapshot>('changeDatabase', data), (result) => {
-                setSnapshot(result);
-                setNotice('Database settings saved.');
-                done();
-              })} />
-          : <div className="empty">
-            <div className="empty-icon" aria-hidden="true">&lt;/&gt;</div>
-            <h1>Your local workspace</h1>
-            <p>Create a site, open an existing project, or install WordPress.</p>
-            <button className="primary" onClick={newProject}>Create a project</button>
-          </div>}
+    <main className="main">
+      <div className={`content ${!active && !showArchive ? 'empty-content' : ''}`}>
+        {!editor && <Feedback error={error} busy={busy} notice={notice} />}
+        {!loaded ? <div className="empty"><p>Loading instances…</p></div>
+          : showArchive ? <>
+            <h1>Archive</h1>
+            {archived.length ? <div className="panel archive-list">
+              {archived.map(({ project, address }) => <div className="archive-row" key={project.id}>
+                <div><strong>{project.name}</strong><small>{address}</small></div>
+                <div className="actions">
+                  <button disabled={!!busy} onClick={() => editInstance(project)}>Settings…</button>
+                  <button disabled={!!busy} onClick={() => action('restore', project.id)}>Restore</button>
+                </div>
+              </div>)}
+            </div> : <p>No archived instances.</p>}
+          </> : active ? <InstanceDetails key={active.project.id} item={active} busy={!!busy} error={error} feedback={busy}
+            action={action} nameOf={nameOf} edit={() => editInstance(active.project)} changeDatabase={changeDatabase} />
+            : <div className="empty">
+              <img src={icon} width="124" height="124" alt="" />
+              <h1>Add your first instance</h1>
+              <p>Choose a folder to run it with PHP at a local HTTPS address.</p>
+              <button className="primary" disabled={!!busy} onClick={newInstance}><Symbol name="folder" />Choose Folder…</button>
+            </div>}
       </div>
     </main>
+
+    {settings ? <Settings snapshot={snapshot} pane={settings} setPane={setSettings} theme={theme}
+      setTheme={(value) => void changeTheme(value)} installation={installation} busy={!!busy}
+      onClose={() => setSettings(null)} install={install}
+      showLog={(item) => { void invoke('installLog', { formula: item.id }).catch((reason: unknown) => setError(errorMessage(reason))); }}
+      openHomebrew={() => { void invoke('openHomebrew').catch((reason: unknown) => setError(errorMessage(reason))); }} />
+      : editor && <InstanceForm draft={editor.draft} editing={editing} snapshot={snapshot} busy={busy} error={error}
+        onChange={(draft) => setEditor({ ...editor, draft })} onClose={closeEditor} pickFolder={() => changeFolder(editor)}
+        openComponents={() => setSettings('components')} save={() => save(editor)} />}
   </div>;
 }
 
-function Field({ name, children }: { name: string; children: ReactNode }) {
-  return <label className="field">{name}{children}</label>;
-}
-
-function ProjectForm({ draft, setDraft, busy, editing, snapshot, install, pick, submit, cancel }: {
-  draft: Draft; setDraft: (draft: Draft) => void; busy: boolean; editing: boolean; snapshot: Snapshot;
-  install: () => void; pick: () => void; submit: () => void; cancel: () => void;
+function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, changeDatabase }: {
+  item: InstanceView; busy: boolean; error: string; feedback: string; action: (method: Action, id: string) => void;
+  nameOf: (id: string) => string; edit: () => void; changeDatabase: (data: DatabaseEdit, onSave: () => void) => void;
 }) {
-  const options = draft.options;
-  const missing = [...new Set(['caddy', options.web, ...(draft.php ? [options.php] : []), options.database])]
-    .filter((id) => !snapshot.runtimes[id]);
-  const folderLocked = editing && draft.kind === 'wordpress';
-
-  function runtimeSelect(kind: RuntimeKind, disabled = false) {
-    return <select value={options[kind]} disabled={disabled || busy}
-      onChange={(event) => setDraft({ ...draft, options: { ...options, [kind]: event.target.value } })}>
-      {snapshot.runtimeChoices.filter((runtime) => runtime.kind === kind).map((runtime) => <option key={runtime.id} value={runtime.id}>
-        {runtime.name}{snapshot.runtimes[runtime.id] ? '' : ' · Install required'}
-      </option>)}
-    </select>;
-  }
-
-  function nameChanged(name: string) {
-    const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60).replace(/-$/, '');
-    const defaultHost = slug(draft.name) + '.local';
-    const host = !editing && (!draft.host || draft.host === defaultHost) ? slug(name) + '.local' : draft.host;
-    setDraft({ ...draft, name, host });
-  }
-  return <><h1>{editing ? 'Edit project' : 'New project'}</h1>
-    <form className="card form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-      {!editing && <div className="choices" aria-label="Project type">
-        {Object.entries(kindNames).map(([kind, label]) => <button type="button" key={kind} aria-pressed={draft.kind === kind}
-          onClick={() => setDraft({ ...draft, kind: kind as Profile, php: kind === 'wordpress' })}>{label}</button>)}
-      </div>}
-      <Field name="Project name"><input required value={draft.name} onChange={(event) => nameChanged(event.target.value)} placeholder="My site" /></Field>
-      <Field name="Document root">
-        <div className="with-button"><input required value={draft.folder} disabled={folderLocked}
-          onChange={(event) => setDraft({ ...draft, folder: event.target.value })} placeholder="Choose a folder" />
-          {!folderLocked && <button type="button" onClick={pick} disabled={busy}>Browse</button>}</div>
-      </Field>
-      <div className="columns">
-        <Field name="Hostname"><input required value={draft.host} placeholder="my-site.local" onChange={(event) => setDraft({ ...draft, host: event.target.value })} /></Field>
-        <Field name="HTTPS routing"><select value={options.routing}
-          onChange={(event) => setDraft({ ...draft, options: { ...options, routing: event.target.value as ProjectOptions['routing'] } })}>
-          <option value="shared">Standard HTTPS</option>
-          <option value="direct">Custom port</option>
-        </select></Field>
-      </div>
-      {options.routing === 'direct' && <Field name="HTTPS port"><input type="number" min={1024} max={65535} value={draft.port} required
-        onChange={(event) => setDraft({ ...draft, port: Number(event.target.value) })} /></Field>}
-      {needsHostsEntry(draft.host.trim().toLowerCase()) && <label className="toggle">
-        <input type="checkbox" checked={options.manageHosts}
-          onChange={(event) => setDraft({ ...draft, options: { ...options, manageHosts: event.target.checked } })} /> Manage this hostname in macOS
-      </label>}
-      <div className="columns">
-        <Field name="Web server">{runtimeSelect('web')}</Field>
-        <Field name="Database runtime">{runtimeSelect('database', editing)}</Field>
-      </div>
-      <label className="toggle"><input type="checkbox" checked={draft.php} disabled={draft.kind === 'wordpress'}
-        onChange={(event) => setDraft({ ...draft, php: event.target.checked })} /> Enable PHP</label>
-      {draft.php && <Field name="PHP version">{runtimeSelect('php')}</Field>}
-      {!editing && draft.kind === 'wordpress' && <p>RAVP downloads WordPress from wordpress.org. Choose an empty document root.</p>}
-      {missing.length > 0 && <div className="banner"><span>Required to run {missing.map((id) => snapshot.runtimeChoices.find((runtime) => runtime.id === id)?.name ?? id).join(', ')}</span>
-        <button type="button" onClick={install}>Manage runtimes</button></div>}
-      <div className="actions">
-        <button type="button" disabled={busy} onClick={cancel}>Cancel</button>
-        <button className="primary" type="submit" disabled={busy || (!editing && missing.length > 0)}>
-          {editing ? 'Save project' : 'Create project'}
-        </button>
-      </div>
-    </form>
-  </>;
-}
-
-function ProjectDetails({ item, busy, action, change, runtimeName, editProject, archive }: {
-  item: ProjectView; busy: boolean;
-  action: (method: string, label: string, id: string, success?: string) => void;
-  change: (data: { id: string; name: string; user: string; password?: string }, done: () => void) => void;
-  runtimeName: (id: string) => string; editProject: () => void; archive: () => void;
-}) {
-  const { project, address, running } = item;
-  const [edit, setEdit] = useState(false);
-  const [trust, setTrust] = useState(false);
-  const [confirmArchive, setConfirmArchive] = useState(false);
-  const db = project.database;
+  const { project, address, running, trusted } = item;
+  const [dialog, setDialog] = useState<'credentials' | 'trust' | 'archive' | null>(null);
   const options = project.options ?? legacyOptions;
-  function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const password = String(fields.get('password'));
-    change({ id: project.id, name: String(fields.get('name')), user: String(fields.get('user')), ...(password ? { password } : {}) },
-      () => setEdit(false));
+  const db = project.database;
+  const request = (method: Action) => action(method, project.id);
+
+  function open() {
+    if (trusted) request('open');
+    else setDialog('trust');
   }
+
+  function saveCredentials(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get('password'));
+    changeDatabase({ id: project.id, name: String(form.get('name')), user: String(form.get('user')),
+      ...(password ? { password } : {}) }, () => setDialog(null));
+  }
+
   return <>
-    <div className="heading">
-      <div><div className="indicator"><span className={running ? 'dot running' : 'dot'} />{running ? 'Running' : 'Stopped'}</div><h1>{project.name}</h1></div>
+    <div className="instance-header">
+      <div className="instance-title">
+        <span className="glyph title-glyph"><Symbol name="server" /></span>
+        <div>
+          <h1>{project.name}</h1>
+          <div className="instance-status"><span className={`status-dot ${running ? 'running' : ''}`} />{running ? 'Running' : 'Stopped'}
+            {project.kind === 'wordpress' && <span className="instance-type">WordPress</span>}</div>
+        </div>
+      </div>
       <div className="actions">
-        <button disabled={busy} onClick={editProject}>Edit project</button>
-        {running && <button disabled={busy} onClick={() => action('open', 'Opening site', project.id)}>Open site ↗</button>}
-        <button disabled={busy} className="primary" onClick={() => action(running ? 'stop' : 'start', running ? 'Stopping project' : 'Starting project', project.id)}>
-          {running ? 'Stop project' : 'Start project'}
+        <button disabled={busy} className={running ? '' : 'primary'} onClick={() => request(running ? 'stop' : 'start')}>
+          <Symbol name={running ? 'stop' : 'play'} />{running ? 'Stop' : 'Start'}
         </button>
+        <details className="instance-menu">
+          <summary className="icon-button" title="Instance Actions" aria-label="Instance Actions"><Symbol name="more" /></summary>
+          <div className="menu-options" onClick={(event) => { event.currentTarget.closest('details')!.open = false; }}>
+            <button disabled={busy} onClick={edit}>Instance Settings…</button>
+            <button disabled={busy} onClick={() => request('logs')}>Open Logs</button>
+            <button disabled={busy} onClick={() => setDialog('archive')}>Archive Instance…</button>
+          </div>
+        </details>
       </div>
     </div>
-    <section className="card detail">
-      <h2>Web server</h2>
-      <dl>
-        <div><dt>Address</dt><dd><code>{address}</code></dd></div>
-        <div><dt>Document root</dt><dd>{project.folder}</dd></div>
-        <div><dt>Services</dt><dd>{runtimeName(options.web)}{project.php && ` · ${runtimeName(options.php)}`}
-          {db && ` · ${runtimeName(options.database)}`}</dd></div>
-      </dl>
-      {needsHostsEntry(project.host) && !options.manageHosts && <p>Add <code>{project.host}</code> to your local hosts file before opening it.</p>}
-      <div className="actions">
-        <button onClick={() => action('logs', 'Opening logs', project.id)} disabled={busy}>Runtime files</button>
-        <button onClick={() => setTrust(true)} disabled={busy || !running}>Trust local certificate</button>
-        <button onClick={() => setConfirmArchive(true)} disabled={busy}>Archive project</button>
+
+    <section className="address-panel" aria-labelledby="address-label">
+      <div className="address-text"><h2 id="address-label">Local Address</h2>
+        <div className="address-value"><code>{address}</code><CopyButton value={address} label="Copy Local Address" /></div>
       </div>
-      {trust && <div className="banner">
-        <span>Trust {project.options?.routing === 'shared' || options.web !== 'caddy' ? 'the RAVP router’s' : 'this project’s'} local certificate authority in your macOS user account.</span>
-        <button disabled={busy || !running} onClick={() => { setTrust(false); action('trust', 'Adding certificate trust', project.id, 'Local CA trusted.'); }}>Trust CA</button>
-        <button onClick={() => setTrust(false)}>Cancel</button>
-      </div>}
-      {confirmArchive && <div className="banner">
-        <span>Archiving stops the project and keeps its files and database. Restore it from Archive.</span>
-        <button disabled={busy} onClick={() => { setConfirmArchive(false); archive(); }}>Confirm archive</button>
-        <button onClick={() => setConfirmArchive(false)}>Cancel</button>
-      </div>}
+      <button className={running ? 'primary' : undefined} disabled={busy || !running} onClick={open}>
+        Open in Browser <Symbol name="open" />
+      </button>
     </section>
-    <section className="card detail">
-      <div className="heading"><h2>Database</h2>{db && !edit && <button disabled={busy} onClick={() => setEdit(true)}>Edit settings</button>}</div>
-      {db ? <>
+
+    <div className="detail-grid">
+      <section className="panel detail" aria-labelledby="server-label">
+        <header className="detail-title"><span className="glyph"><Symbol name="folder" /></span><h2 id="server-label">Server</h2></header>
         <dl>
-          <div><dt>Database name</dt><dd><code>{db.name}</code></dd></div>
-          <div><dt>Login</dt><dd><code>{db.user}</code></dd></div>
-          <div><dt>Unix socket</dt><dd><code>{item.socket}</code></dd></div>
+          <div><dt>Folder</dt><dd className="path-value"><span title={project.folder}>{project.folder}</span>
+            <button className="ghost icon-button" title="Show in Finder" aria-label="Show in Finder" disabled={busy}
+              onClick={() => request('showFolder')}><Symbol name="open" /></button></dd></div>
+          <div><dt>Web Server</dt><dd>{nameOf(options.web)}</dd></div>
+          <div><dt>PHP</dt><dd>{project.php ? nameOf(options.php) : 'Static files only'}</dd></div>
         </dl>
-        {edit && <form className="form editing" onSubmit={save}>
-          <div className="columns">
-            <Field name="Database name"><input name="name" defaultValue={db.name} required /></Field>
-            <Field name="Login"><input name="user" defaultValue={db.user} required /></Field>
-          </div>
-          <Field name="New password"><input name="password" type="password" autoComplete="new-password" placeholder="Leave blank to keep current password" /></Field>
-          <p>A new database name copies the schema and keeps the original as a backup.</p>
-          <div className="actions"><button type="button" disabled={busy} onClick={() => setEdit(false)}>Cancel</button>
-            <button type="submit" className="primary" disabled={busy}>Save settings</button></div>
-        </form>}
-      </> : <p>This project has no database.</p>}
-    </section>
+      </section>
+      <section className="panel detail" aria-labelledby="database-label">
+        <header className="detail-title"><span className="glyph"><Symbol name="database" /></span><h2 id="database-label">Database</h2>
+          {db && <button className="ghost detail-action" disabled={busy} onClick={() => setDialog('credentials')}>Edit Credentials…</button>}
+        </header>
+        {db ? <dl>
+          <div><dt>Version</dt><dd>{nameOf(options.database)}</dd></div>
+          <div><dt>Database</dt><dd><code>{db.name}</code></dd></div>
+          <div><dt>Username</dt><dd><code>{db.user}</code></dd></div>
+          {item.socket && <div><dt>Unix Socket</dt><dd className="path-value"><code title={item.socket}>{item.socket}</code>
+            <CopyButton value={item.socket} label="Copy Unix Socket Path" /></dd></div>}
+        </dl> : <p>No database configured.</p>}
+      </section>
+    </div>
+
+    {dialog === 'credentials' && db && <Dialog title="Database Credentials" onClose={() => { if (!busy) setDialog(null); }}>
+      <form onSubmit={saveCredentials}>
+        <div className="dialog-body">
+          <Feedback error={error} busy={feedback} />
+          <fieldset className="form-fields" disabled={busy}>
+            <div className="form-grid">
+              <Field label="Database Name"><input name="name" defaultValue={db.name} required /></Field>
+              <Field label="Username"><input name="user" defaultValue={db.user} required /></Field>
+            </div>
+            <Field label="New Password"><input type="password" name="password" autoComplete="new-password" placeholder="Leave blank to keep current password" /></Field>
+            <p>Changing the database name copies its contents and keeps the original as a backup.</p>
+          </fieldset>
+        </div>
+        <footer className="dialog-actions">
+          <button type="button" disabled={busy} onClick={() => setDialog(null)}>Cancel</button>
+          <button type="submit" className="primary" disabled={busy}>Save Credentials</button>
+        </footer>
+      </form>
+    </Dialog>}
+    {dialog === 'trust' && <Dialog title="Allow Local HTTPS" onClose={() => setDialog(null)}>
+      <div className="dialog-body"><p>Trust the RAVP certificate in macOS to open local HTTPS addresses without a browser warning.</p></div>
+      <footer className="dialog-actions">
+        <button onClick={() => setDialog(null)}>Cancel</button>
+        <button className="primary" onClick={() => { setDialog(null); request('trust'); }}>Trust &amp; Open</button>
+      </footer>
+    </Dialog>}
+    {dialog === 'archive' && <Dialog title={`Archive ${project.name}?`} onClose={() => setDialog(null)}>
+      <div className="dialog-body"><p>The instance stops and moves to Archive. You can restore it with its folder and database.</p></div>
+      <footer className="dialog-actions">
+        <button onClick={() => setDialog(null)}>Cancel</button>
+        <button className="primary" onClick={() => { setDialog(null); request('archive'); }}>Archive Instance</button>
+      </footer>
+    </Dialog>}
   </>;
 }
 

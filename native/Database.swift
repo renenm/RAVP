@@ -32,7 +32,7 @@ struct Database {
     }
 
     func start() throws -> Process {
-        guard let settings = project.database else { throw Failure("This project has no database.") }
+        guard let settings = project.database else { throw Failure("This instance has no database.") }
         guard programs.has(runtime) else { throw Failure("Install \(runtime.label) first.") }
         guard paths.dbSocket.path.utf8.count < 104 else {
             throw Failure("The database socket path is too long for macOS.")
@@ -59,7 +59,7 @@ struct Database {
     }
 
     private func ready(_ process: Process, user: String, password: String) throws {
-        try Command.wait(for: process, message: "\(runtime.label) did not become ready. See the project’s runtime logs.") {
+        try Command.wait(for: process, message: "\(runtime.label) did not start. Open the instance logs for details.") {
             guard FileManager.default.fileExists(atPath: paths.dbSocket.path) else { return false }
             return (try? query("SELECT 1;", user: user, password: password)) != nil
         }
@@ -71,14 +71,22 @@ struct Database {
         let staged = working.appendingPathComponent(dataDirectory.lastPathComponent)
         let managementPassword = UUID().uuidString + UUID().uuidString
         let appPassword = DatabaseSettings.initialPassword
-        let args = ["--no-defaults", "--basedir=\(programs.directory(runtime))", "--datadir=\(staged.path)",
-                    "--tmpdir=\(working.path)"]
-        let initializer = runtime.isMySQL ? server : executable("mariadb-install-db")
-        let initialize = runtime.isMySQL ? ["--initialize-insecure"] : [
+        // The MariaDB shell initializer splits --basedir and additional flags on spaces.
+        let directory = URL(fileURLWithPath: programs.directory(runtime), isDirectory: true)
+        let args = ["--no-defaults", "--basedir=\(runtime.isMySQL ? directory.path : ".")", "--datadir=\(staged.path)"]
+        let script = runtime == .bundledMariaDB ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"
+        let initializer = runtime.isMySQL ? server : programs.executable(runtime, script)
+        let initialize = runtime.isMySQL ? ["--initialize-insecure", "--tmpdir=\(working.path)"] : [
             "--auth-root-authentication-method=normal", "--skip-test-db", "--skip-networking"
         ]
-        try Command.run(initializer, args + initialize, timeout: 120,
-                        failure: "\(runtime.label) could not initialize the project’s data directory.")
+        let log = paths.databaseLog(for: runtime)
+        if !FileManager.default.fileExists(atPath: log.path) { try writePrivate("", to: log) }
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        try output.seekToEnd()
+        try Command.run(initializer, args + initialize, timeout: 120, environment: ["TMPDIR": working.path], directory: directory,
+                        output: output, errorOutput: output,
+                        failure: "\(runtime.label) could not set up its data directory. Open the instance logs for details.")
 
         let process = try launch(data: staged)
         do {

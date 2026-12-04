@@ -16,7 +16,7 @@ enum Hosts {
         }
 
         try Administrator.run("/usr/bin/perl", ["-e", update, "--", "write", "/private/etc/hosts"] + names,
-                              failure: "macOS did not update the RAVP entries in the hosts file.")
+                              failure: "macOS did not register the local address. Start the instance again and approve the macOS prompt.")
         try? Command.run("/usr/bin/dscacheutil", ["-flushcache"], failure: "Could not refresh the DNS cache.")
     }
 

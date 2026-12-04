@@ -10,7 +10,7 @@ jobs:
   package:
     name: Package Apple Silicon release
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,4 +98,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "RAVP $GITHUB_REF_NAME" --notes-file release/BUILD-STATUS.txt \
-            release/*.dmg release/*.zip release/*.sha256
+            release/*.dmg release/*.zip release/*-sources.tar release/*.sha256

@@ -4,6 +4,9 @@ import Darwin
 enum RuntimeKind: String, Encodable { case web, php, database }
 
 enum Runtime: String, Codable, CaseIterable {
+    case bundledApache = "bundled-apache"
+    case bundledPHP = "bundled-php"
+    case bundledMariaDB = "bundled-mariadb"
     case caddy, nginx, httpd, php, mariadb, mysql
     case php84 = "php@8.4"
     case php83 = "php@8.3"
@@ -14,9 +17,9 @@ enum Runtime: String, Codable, CaseIterable {
 
     var kind: RuntimeKind {
         switch self {
-        case .caddy, .nginx, .httpd: return .web
-        case .php, .php84, .php83, .php82: return .php
-        case .mariadb, .mariadb118, .mariadb123, .mysql, .mysql84: return .database
+        case .bundledApache, .caddy, .nginx, .httpd: return .web
+        case .bundledPHP, .php, .php84, .php83, .php82: return .php
+        case .bundledMariaDB, .mariadb, .mariadb118, .mariadb123, .mysql, .mysql84: return .database
         }
     }
 
@@ -24,18 +27,31 @@ enum Runtime: String, Codable, CaseIterable {
         switch self {
         case .caddy: return "Caddy"
         case .nginx: return "Nginx"
-        case .httpd: return "Apache HTTP Server"
-        case .php: return "PHP-FPM (Homebrew default)"
+        case .bundledApache, .httpd: return "Apache"
+        case .bundledPHP: return "PHP 8.4"
+        case .php: return "PHP"
         case .php84: return "PHP 8.4"
         case .php83: return "PHP 8.3"
         case .php82: return "PHP 8.2"
-        case .mariadb: return "MariaDB (Homebrew default)"
-        case .mariadb118: return "MariaDB 11.8"
+        case .bundledMariaDB, .mariadb118: return "MariaDB 11.8"
+        case .mariadb: return "MariaDB"
         case .mariadb123: return "MariaDB 12.3"
-        case .mysql: return "MySQL (Homebrew default)"
+        case .mysql: return "MySQL"
         case .mysql84: return "MySQL 8.4"
         }
     }
+
+    var bundledDirectory: String? {
+        switch self {
+        case .bundledApache: return "httpd"
+        case .bundledPHP: return "php"
+        case .bundledMariaDB: return "mariadb"
+        case .caddy: return "caddy"
+        default: return nil
+        }
+    }
+
+    var webExecutable: String { self == .bundledApache ? "httpd" : rawValue }
 
     var isMySQL: Bool { self == .mysql || self == .mysql84 }
     var databaseServer: String { isMySQL ? "mysqld" : "mariadbd" }
@@ -44,20 +60,33 @@ enum Runtime: String, Codable, CaseIterable {
 
     var executables: [String] {
         switch kind {
-        case .web: return ["bin/\(rawValue)"]
+        case .web: return ["bin/\(webExecutable)"]
         case .php: return ["sbin/php-fpm"]
         case .database:
-            let names = [databaseServer, databaseClient, databaseDump] + (isMySQL ? [] : ["mariadb-install-db"])
-            return names.map { "bin/\($0)" }
+            let clients = [databaseServer, databaseClient, databaseDump].map { "bin/\($0)" }
+            return isMySQL ? clients : clients + [self == .bundledMariaDB ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"]
         }
     }
 }
 
 struct Programs {
     var prefix = "/opt/homebrew"
+    var bundle = Bundle.main.resourceURL?.appendingPathComponent("services", isDirectory: true)
 
-    var brew: String { "\(prefix)/bin/brew" }
-    func directory(_ runtime: Runtime) -> String { "\(prefix)/opt/\(runtime.rawValue)" }
+    private var brew: String { "\(prefix)/bin/brew" }
+    var hasHomebrew: Bool { usable(brew) }
+
+    func isBundled(_ runtime: Runtime) -> Bool {
+        guard runtime == .caddy else { return runtime.bundledDirectory != nil }
+        return bundle.map { usable($0.appendingPathComponent("caddy/bin/caddy").path) } ?? false
+    }
+
+    func directory(_ runtime: Runtime) -> String {
+        if isBundled(runtime), let name = runtime.bundledDirectory {
+            return bundle?.appendingPathComponent(name).path ?? "/nonexistent/ravp/\(name)"
+        }
+        return "\(prefix)/opt/\(runtime.rawValue)"
+    }
 
     func executable(_ runtime: Runtime, _ path: String) -> String {
         let installed = "\(directory(runtime))/\(path)"
@@ -69,29 +98,56 @@ struct Programs {
         runtime.executables.allSatisfy { usable(executable(runtime, $0)) }
     }
 
-    var installed: [String: Bool] {
-        var result = Dictionary(uniqueKeysWithValues: Runtime.allCases.map { ($0.rawValue, has($0)) })
-        result["brew"] = usable(brew)
-        return result
+    func version(_ runtime: Runtime) -> String? {
+        if isBundled(runtime) {
+            let version = try? String(contentsOfFile: "\(directory(runtime))/VERSION", encoding: .utf8)
+            return version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let binary = URL(fileURLWithPath: executable(runtime, runtime.executables[0])).resolvingSymlinksInPath()
+        let keg = binary.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+        guard let range = keg.range(of: #"^\d+(?:\.\d+)+"#, options: .regularExpression) else { return nil }
+        return String(keg[range])
     }
 
     func usable(_ path: String) -> Bool { FileManager.default.isExecutableFile(atPath: path) }
 
-    func install(_ runtime: Runtime) throws {
-        guard usable(brew) else { throw Failure("Install Apple Silicon Homebrew first.") }
+    func install(_ runtime: Runtime, log: URL) throws {
+        if has(runtime) { return }
+        guard !isBundled(runtime) else { throw Failure("Reinstall RAVP to restore \(runtime.label).") }
+        guard hasHomebrew else { throw Failure("Install Homebrew to add \(runtime.label).") }
         let formula = runtime.rawValue
-        let flags = runtime.kind == .database ? ["--skip-link", "--skip-post-install"] : []
-        try Command.run(brew, ["install"] + flags + [formula], timeout: 900, environment: [
-            "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1"
-        ], failure: "Homebrew could not install \(formula). Check the Homebrew installation and try again.")
+        let flags = ["--skip-link"] + (runtime.kind == .database ? ["--skip-post-install"] : [])
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try writePrivate("$ brew install \((flags + [formula]).joined(separator: " "))\n", to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        try output.seekToEnd()
+        do {
+            try Command.run(brew, ["install"] + flags + [formula], timeout: 900, environment: [
+                "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_COLOR": "1"
+            ], output: output, errorOutput: output, failure: "Homebrew could not install \(runtime.label).")
+            guard has(runtime) else {
+                throw Failure("Homebrew finished but RAVP could not find \(runtime.label) in \(directory(runtime)).")
+            }
+        } catch {
+            let input = try FileHandle(forReadingFrom: log)
+            defer { try? input.close() }
+            let end = try input.seekToEnd()
+            try input.seek(toOffset: end > 8192 ? end - 8192 : 0)
+            let detail = String(decoding: try input.readToEnd() ?? Data(), as: UTF8.self)
+                .split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("$ brew") }.suffix(10).joined(separator: "\n")
+            throw Failure(error.localizedDescription + (detail.isEmpty ? "" : "\n\n" + detail))
+        }
     }
 }
 
 enum Command {
-    static func process(_ path: String, _ args: [String], environment: [String: String] = [:]) -> Process {
+    static func process(_ path: String, _ args: [String], environment: [String: String] = [:], directory: URL? = nil) -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
+        if let directory { process.currentDirectoryURL = directory }
         process.environment = [
             "PATH": "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(), "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"
@@ -103,11 +159,13 @@ enum Command {
     }
 
     static func run(_ path: String, _ args: [String], timeout: TimeInterval = 30,
-                    environment: [String: String] = [:], input: FileHandle? = nil, output: FileHandle? = nil,
+                    environment: [String: String] = [:], directory: URL? = nil, input: FileHandle? = nil,
+                    output: FileHandle? = nil, errorOutput: FileHandle? = nil,
                     failure: String) throws {
-        let command = process(path, args, environment: environment)
+        let command = process(path, args, environment: environment, directory: directory)
         if let input { command.standardInput = input }
         if let output { command.standardOutput = output }
+        if let errorOutput { command.standardError = errorOutput }
         let finished = DispatchSemaphore(value: 0)
         command.terminationHandler = { _ in finished.signal() }
         try command.run()

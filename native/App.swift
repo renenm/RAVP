@@ -3,6 +3,22 @@ import WebKit
 
 private let uiURL = URL(string: "ravp://ui/index.html")!
 
+private enum Appearance: String {
+    case system, light, dark
+
+    static var current: Appearance {
+        Appearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "") ?? .system
+    }
+
+    func apply() {
+        switch self {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 final class Assets: NSObject, WKURLSchemeHandler {
     let root: URL
     init(_ root: URL) { self.root = root }
@@ -20,10 +36,11 @@ final class Assets: NSObject, WKURLSchemeHandler {
             return
         }
         let file = root.appendingPathComponent(parts.joined(separator: "/"))
-        let mime = ["html": "text/html", "js": "text/javascript", "css": "text/css"][file.pathExtension]
+        let mime = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8",
+                    "css": "text/css; charset=utf-8", "png": "image/png"][file.pathExtension]
         guard let mime, let bytes = try? Data(contentsOf: file),
               let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                headerFields: ["Content-Type": mime + "; charset=utf-8", "Access-Control-Allow-Origin": "*"]) else {
+                headerFields: ["Content-Type": mime, "Access-Control-Allow-Origin": "*"]) else {
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
@@ -48,16 +65,38 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
             replyHandler(nil, "Invalid application request.")
             return
         }
+        let data = body["data"] as? [String: Any] ?? [:]
+        if method == "appearance" {
+            if let value = data["value"] as? String, let appearance = Appearance(rawValue: value) {
+                UserDefaults.standard.set(appearance.rawValue, forKey: "appearance")
+                appearance.apply()
+            }
+            replyHandler(Appearance.current.rawValue, nil)
+            return
+        }
+        if method == "copy", let value = data["value"] as? String {
+            NSPasteboard.general.clearContents()
+            replyHandler(NSPasteboard.general.setString(value, forType: .string), nil)
+            return
+        }
+        if method == "openHomebrew" {
+            NSWorkspace.shared.open(URL(string: "https://brew.sh/")!)
+            replyHandler(true, nil)
+            return
+        }
         if method == "pickFolder" {
             let picker = NSOpenPanel()
             picker.canChooseFiles = false
             picker.canChooseDirectories = true
             picker.canCreateDirectories = true
             picker.allowsMultipleSelection = false
-            picker.prompt = "Select Document Root"
-            picker.begin { response in
+            picker.prompt = "Choose Folder"
+            if let path = data["folder"] as? String, !path.isEmpty { picker.directoryURL = URL(fileURLWithPath: path) }
+            let selected: (NSApplication.ModalResponse) -> Void = { response in
                 replyHandler(response == .OK ? picker.url?.path ?? "" : "", nil)
             }
+            if let window = NSApp.keyWindow { picker.beginSheetModal(for: window, completionHandler: selected) }
+            else { picker.begin(completionHandler: selected) }
             return
         }
 
@@ -73,7 +112,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     let result = try self.json(self.engine.snapshot())
                     DispatchQueue.main.async { replyHandler(["id": id.uuidString, "snapshot": result], nil) }
                     return
-                case "start", "stop", "trust", "open", "logs", "archive", "restore":
+                case "start", "stop", "trust", "open", "logs", "showFolder", "archive", "restore":
                     let id = try decoder.decode(ProjectAction.self, from: payload).id
                     switch method {
                     case "start": try self.engine.start(id)
@@ -83,9 +122,12 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     case "trust": try self.engine.trust(id)
                     case "open":
                         let view = try self.engine.view(id)
-                        guard view.running else { throw Failure("Start the project before opening it.") }
+                        guard view.running else { throw Failure("Start the instance before opening it in your browser.") }
                         let url = view.project.url
                         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+                    case "showFolder":
+                        let path = try self.engine.view(id).project.folder
+                        DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
                     default:
                         let path = try self.engine.view(id).logs
                         DispatchQueue.main.async { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
@@ -94,10 +136,12 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     try self.engine.changeDatabase(decoder.decode(DatabaseEdit.self, from: payload))
                 case "editProject":
                     try self.engine.edit(decoder.decode(ProjectEdit.self, from: payload))
-                case "syncHosts":
-                    try self.engine.syncHosts()
                 case "install":
                     try self.engine.install(decoder.decode(RuntimeInstall.self, from: payload).formula)
+                case "installLog":
+                    let log = self.engine.installLog(try decoder.decode(RuntimeInstall.self, from: payload).formula)
+                    guard FileManager.default.fileExists(atPath: log.path) else { throw Failure("There is no installation log yet.") }
+                    DispatchQueue.main.async { NSWorkspace.shared.open(log) }
                 default:
                     throw Failure("Unknown application request.")
                 }
@@ -128,6 +172,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    private weak var webView: WKWebView?
     private var bridge: Bridge?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -154,7 +199,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "ravp")
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = bridge
-        view.load(URLRequest(url: uiURL))
+        self.webView = view
+        Appearance.current.apply()
 
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 730),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -166,9 +212,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         window.contentView = view
         window.center()
+        window.setFrameAutosaveName("RAVP")
         window.makeKeyAndOrderFront(nil)
         self.window = window
+        view.load(URLRequest(url: uiURL))
         NSApp.activate()
+    }
+
+    @objc func showSettings(_ sender: Any?) { send("settings") }
+    @objc func newInstance(_ sender: Any?) { send("new-instance") }
+
+    private func send(_ action: String) {
+        window?.makeKeyAndOrderFront(nil)
+        webView?.evaluateJavaScript("window.dispatchEvent(new Event('ravp:\(action)'))", completionHandler: nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -189,9 +245,28 @@ struct RAVPApplication {
         let menu = NSMenu()
         let appMenuItem = NSMenuItem()
         menu.addItem(appMenuItem)
-        let appMenu = NSMenu()
+        let appMenu = NSMenu(title: "RAVP")
+        appMenu.addItem(withTitle: "About RAVP", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",").target = delegate
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit RAVP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
+
+        let file = NSMenuItem()
+        menu.addItem(file)
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New Server Instance…", action: #selector(AppDelegate.newInstance(_:)), keyEquivalent: "n").target = delegate
+        file.submenu = fileMenu
+
+        let edit = NSMenuItem()
+        menu.addItem(edit)
+        let editMenu = NSMenu(title: "Edit")
+        for (title, action, shortcut) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"),
+                                          ("Select All", "selectAll:", "a")] {
+            editMenu.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: shortcut)
+        }
+        edit.submenu = editMenu
         application.mainMenu = menu
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }

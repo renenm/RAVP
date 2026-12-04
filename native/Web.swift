@@ -162,9 +162,9 @@ struct WebBackend {
             try writePrivate(apache(site, log: log), to: config)
             args = ["-DFOREGROUND", "-f", config.path]
         }
-        let process = try Command.launch(programs.executable(runtime, "bin/\(runtime.rawValue)"), args, log: log)
+        let process = try Command.launch(programs.executable(runtime, "bin/\(runtime.webExecutable)"), args, log: log)
         do {
-            try Command.wait(for: process, message: "\(runtime.label) did not start. See the project’s runtime logs.") {
+            try Command.wait(for: process, message: "\(runtime.label) did not start. Open the instance logs for details.") {
                 canConnect(to: port)
             }
             return process
@@ -213,10 +213,14 @@ struct WebBackend {
     }
 
     private func apache(_ site: URL, log: URL) -> String {
-        let directory = programs.directory(.httpd)
+        let runtime = project.configuration.web
+        let directory = programs.directory(runtime)
+        let bundled = programs.isBundled(runtime)
+        let moduleDirectory = bundled ? "\(directory)/modules" : "\(directory)/lib/httpd/modules"
+        let mime = bundled ? "\(directory)/conf/mime.types" : "\(programs.prefix)/etc/httpd/mime.types"
         let modules = ["mpm_event", "unixd", "authz_core", "dir", "mime", "alias", "proxy", "proxy_fcgi"]
             .compactMap { name -> String? in
-                let path = "\(directory)/lib/httpd/modules/mod_\(name).so"
+                let path = "\(moduleDirectory)/mod_\(name).so"
                 guard FileManager.default.fileExists(atPath: path) else { return nil }
                 return "LoadModule \(name)_module \(caddyQuote(path))"
             }
@@ -231,12 +235,14 @@ struct WebBackend {
             """
         return """
             ServerRoot \(caddyQuote(directory))
+            DefaultRuntimeDir \(caddyQuote(paths.root.path))
             \(modules.joined(separator: "\n"))
-            ServerName \(project.host)
+            ServerName https://\(project.host):\(project.httpsPort)
+            UseCanonicalName On
             Listen 127.0.0.1:\(port)
             PidFile \(caddyQuote(paths.root.appendingPathComponent("httpd.pid").path))
             ErrorLog \(caddyQuote(log.path))
-            TypesConfig \(caddyQuote(programs.prefix + "/etc/httpd/mime.types"))
+            TypesConfig \(caddyQuote(mime))
             StartServers 1
             DocumentRoot \(caddyQuote(site.path))
             <Directory />

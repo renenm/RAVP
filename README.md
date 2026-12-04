@@ -1,70 +1,56 @@
-```text
-  ____       _    __     __  ____
- |  _ \     / \   \ \   / / |  _ \
- | |_) |   / _ \   \ \ / /  | |_) |
- |  _ <   / ___ \   \ V /   |  __/
- |_| \_\ /_/   \_\   \_/    |_|
-```
-
 # RAVP
 
-**A modern and elegant PHP development environment, built exclusively for Apple Silicon.**
+RAVP runs local PHP and WordPress sites on Apple Silicon Macs with macOS 14 or later. Each server instance has its own folder, HTTPS address and database.
 
-Manage local PHP and WordPress sites from one macOS window. Each project has its own document root, local HTTPS address and isolated MariaDB or MySQL server.
+## Install and start an instance
 
-**Early development** · macOS 14+ · Apple M-series · arm64
+1. Open the DMG and drag **RAVP** into **Applications**.
+2. Open RAVP and click **Choose Folder…**. RAVP suggests a name and a local address such as `https://my-site.test`.
+3. Click **Add & Start**. Apache, PHP 8.4 and MariaDB 11.8 are included. macOS may ask for permission to register the local hostname and open HTTPS port 443.
+4. Click **Open in Browser**. The first time, choose **Trust & Open** and approve the local HTTPS certificate in macOS.
 
-## Quick start
+To set up WordPress, choose an empty folder and select **Install WordPress**. RAVP downloads WordPress from WordPress.org and configures the connection to the instance’s database.
 
-1. Install [Homebrew](https://brew.sh) for Apple Silicon. To build RAVP, install Node.js 24 and Apple’s Command Line Tools.
-2. Run `npm ci` and `npm run app`, then open `build/RAVP.app`.
-3. Install Caddy and your preferred database in **Runtimes**. Install Apache or Nginx to use it as the web server and choose a PHP-FPM version for PHP or WordPress.
-4. Create a project, select its document root and runtimes, then click **Start project**.
-5. Click **Trust local certificate**, approve the macOS prompt if shown, and click **Open site**.
+## Manual updates
 
-For WordPress, choose an empty folder. RAVP downloads the latest release from [WordPress.org](https://wordpress.org/download/) and fills in the database settings so you can complete WordPress setup in the browser.
+Quit RAVP, open the new DMG and drag the new RAVP into **Applications**. Choose **Replace**, then reopen the app. The instance catalog, database files and local HTTPS certificates are stored in `~/Library/Application Support/RAVP`. Database passwords stay in macOS Keychain, appearance stays in macOS preferences, and your served files stay in the folders you selected. A build signed with a different identity can trigger a new Keychain access prompt.
 
-## One database per project
+## Instance settings
+
+Select an instance in the sidebar. Its menu opens **Instance Settings**, the logs and the archive action. Archived instances keep their files and database and can be restored from **Archive**.
+
+The **Advanced** section shows **Standard HTTPS (443)** or lets you set a custom port. Standard HTTPS shares port 443 across instances and redirects HTTP on port 80 when available. RAVP registers managed hostnames with macOS automatically and preserves manual entries. Caddy handles local HTTPS in the background and forwards requests to the chosen web server. The PHP version shown in the app is the version that executes PHP requests.
+
+Open **RAVP → Settings…** (`⌘,`) to choose **System**, **Light** or **Dark**. **Components** shows included versions, installed versions and optional versions available through Apple Silicon Homebrew. An installation displays progress and saves an installation log with Homebrew’s output. Existing instances keep their selected versions and database engine when RAVP is updated.
+
+## Database connection
 
 | Setting | Default |
 | --- | --- |
-| Engine | MariaDB by default, with a separate server process and persistent data directory |
-| Database name | `app` |
-| Login | `root` |
+| Engine | Included MariaDB 11.8, with a separate process and data directory for each instance |
+| Database | `app` |
+| Username | `root` |
 | Password | `root` |
-| Connection | The project’s private Unix socket, shown in **Database** |
+| Connection | The instance’s Unix socket shown under **Database** |
 
-These credentials are defaults for local development. The login has privileges on its project’s schema. Both database engines use private Unix sockets. Each project uses the database engine and Homebrew version selected at creation. In **Database → Edit settings**, you can replace the schema name, login and password. A different schema name copies the data and retains the original schema as a backup. RAVP updates the connection for WordPress sites created through the app. For projects you brought into RAVP, update their connection settings after changing database credentials.
-
-## Projects and local addresses
-
-New projects open at addresses like `https://my-site.local`. The shared listener uses standard HTTPS on loopback. On the first project start, macOS asks for permission to open the standard ports. When the HTTP port is available, a bare hostname redirects to HTTPS. Choose **Custom port** for an address such as `https://my-site.local:52852`. Existing custom ports are kept. Caddy handles HTTPS and forwards Apache and Nginx traffic to local backend listeners. One trusted RAVP certificate authority covers the routed projects.
-
-Use the suggested `.local` hostname or enter your own domain, such as `my-site.tld`. **Manage this hostname in macOS** maps the name to loopback after you create, edit, archive or restore the project. macOS requests administrator approval when the hosts file needs to change. **Sync local hosts** retries synchronization and preserves manual entries. `.localhost` works with the browser’s built-in loopback resolution.
-
-**Edit project** changes its name, address, web server and PHP runtime. The document root is editable for existing and static sites. **Archive project** stops a project and frees its address while retaining its files, database and credentials. Use **Archive** to edit or restore archived projects.
+Bundled PHP uses the instance’s database socket for local connections. Use **Edit Credentials…** to change the database name, user or password. A new database name copies the data and keeps the original schema as a backup. RAVP updates the connection for WordPress installed through the app. Update your connection settings in other apps after changing credentials.
 
 ## Build and verification
+
+Install Node.js 24 and Apple’s Command Line Tools, then run `npm ci`. Building the app the first time downloads checksum-pinned sources and compiles the relocatable server components for macOS 14. Subsequent builds reuse the component archives in `build/`.
 
 | Command | Result |
 | --- | --- |
 | `npm run dev` | Frontend preview in a browser |
-| `npm run app` | Native arm64 app in `build/RAVP.app` |
-| `npm test` | Project lifecycle, hosts file, SQLite and offline WordPress tests |
-| `npm test -- --mariadb` | Two isolated Homebrew MariaDB instances with credential changes and rollback |
-| `npm test -- --mysql` | The same database integration checks with Homebrew `mysql@8.4` |
-| `npm test -- --web` | Shared HTTPS and PHP through Caddy, Apache and Nginx |
-| `npm run release:local` | DMG, ZIP and SHA-256 checksums in `release/` |
-| `npm run release:local -- --zip-only` | ZIP and SHA-256 checksum |
+| `npm run app` | Native app with included components in `build/RAVP.app` |
+| `npm test` | Instance lifecycle, hosts file, SQLite, WordPress and installation feedback checks |
+| `npm test -- --bundled` | Packaged Apache, PHP, MariaDB and HTTPS with a relocated bundle and persistent database |
+| `npm test -- --mariadb --mysql --web` | Optional Homebrew database and shared HTTPS checks |
+| `npm run release:local` | Drag-and-drop DMG, ZIP, component sources and SHA-256 checksums in `release/` |
+| `npm run release:local -- --zip-only` | ZIP, component sources and SHA-256 checksums |
 
-RAVP embeds the React interface in WKWebView. The packaged app runs without a Node server or container. Swift manages native Homebrew runtimes, the SQLite project catalog and Keychain entries.
+RAVP uses React in WKWebView with a Swift service manager. Apache, PHP and MariaDB are built using pinned [Nexus binaries build recipes](https://github.com/NexusLocal/binaries) with a macOS 14 deployment target. The build downloads [Caddy’s arm64 release](https://github.com/caddyserver/caddy/releases). Component licenses and source manifests are included in the bundle. Release artifacts include the Apache, PHP and MariaDB sources used in the build.
 
-[CI](https://github.com/renenm/RAVP/actions/workflows/ci.yml) builds on a standard Apple Silicon runner and uploads a temporary artifact. A matching `v<version>` tag triggers the [release workflow](https://github.com/renenm/RAVP/actions/workflows/release.yml), which prepares a draft release. Ad hoc packages are identified as such. Set the repository’s Apple signing and notary secrets to produce Developer ID signed and notarized packages. For local notarization, use `RAVP_SIGN_IDENTITY` with an `APPLE_NOTARY_PROFILE` configured in your Keychain.
+[CI](https://github.com/renenm/RAVP/actions/workflows/ci.yml) tests and packages the app on Apple Silicon. A matching `v<version>` tag triggers the [release workflow](https://github.com/renenm/RAVP/actions/workflows/release.yml), which prepares a draft release. Set the repository’s Apple signing and notary secrets to produce Developer ID signed and notarized packages. For local notarization, use `RAVP_SIGN_IDENTITY` with an `APPLE_NOTARY_PROFILE` configured in your Keychain.
 
-## Runtime provider
-
-RAVP uses the Homebrew installations of Caddy, Apache and Nginx. The runtime chooser includes the default Homebrew PHP, MariaDB and MySQL formulae and their supported versioned formulae. Database formulae are installed without globally linking their commands or initializing a shared database directory.
-
-RAVP is for local development. Sites and application-backed services stay on loopback or use private Unix sockets. Generated certificates, Keychain credentials, database data, user projects and build output belong outside the public source tree. Homebrew supplies separately licensed runtimes.
-
-The project source is available under the [MIT License](LICENSE).
+RAVP source is available under the [MIT License](LICENSE).

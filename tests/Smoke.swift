@@ -25,7 +25,8 @@ struct Smoke {
                                            port: 8443, kind: .existing, php: false))
         let two = try Project(ProjectDraft(name: "Two", folder: working.path, host: "two.localhost",
                                            port: 8444, kind: .wordpress, php: false))
-        try require(one.id != two.id && one.database == .initial && !one.php, "Project defaults")
+        try require(one.id != two.id && one.database == .initial && one.php && one.configuration == .newInstance,
+                    "New instances must use the included Apache, PHP and MariaDB stack")
         try require(two.php && two.database == .initial, "WordPress dependencies")
         try require(caddyQuote("/a b/\"c") == "\"/a b/\\\"c\"", "Caddy path quoting")
         for host in ["foo..localhost", "x.localhost/config", "x\nlocalhost", "dev.local:443", "127.0.0.1"] {
@@ -50,6 +51,7 @@ struct Smoke {
         try wordpressInstallation(working: working)
         try projectLifecycle(working: working, legacy: one)
         try hostsFile(working: working)
+        try installationFeedback(working: working)
         let prefix = ProcessInfo.processInfo.environment["RAVP_TEST_HOMEBREW_PREFIX"] ?? "/opt/homebrew"
         let programs = Programs(prefix: prefix)
         if CommandLine.arguments.contains("--mariadb") {
@@ -60,6 +62,9 @@ struct Smoke {
         }
         if CommandLine.arguments.contains("--web") {
             try webIntegration(working: working, programs: programs)
+        }
+        if CommandLine.arguments.contains("--bundled") {
+            try bundledIntegration(working: working)
         }
     }
 
@@ -132,12 +137,25 @@ struct Smoke {
     private static func projectLifecycle(working: URL, legacy: Project) throws {
         var saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any] ?? [:]
         saved.removeValue(forKey: "options")
+        saved["php"] = false
         let project = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: saved))
-        try require(project.configuration == ProjectOptions() && !project.routed && project.httpsPort == 8443, "Legacy project address changed")
+        try require(project.configuration == ProjectOptions() && !project.php && !project.routed && project.httpsPort == 8443,
+                    "Legacy instance settings changed")
         let root = working.appendingPathComponent("lifecycle")
         let engine = try Engine(root: root, passwords: MemoryCredentials())
         let store = try ProjectStore(url: root.appendingPathComponent("projects.sqlite"))
         try store.save(project)
+        for (host, port, expected) in [(project.host, 8444, project.host), ("other.localhost", 8443, "HTTPS port 8443")] {
+            let conflict = ProjectDraft(name: "Conflicting", folder: working.path, host: host, port: port,
+                                        kind: .existing, php: true, options: ProjectOptions())
+            do {
+                _ = try engine.create(conflict)
+                throw Failure("A conflicting address was accepted")
+            } catch {
+                try require(error.localizedDescription.contains(expected) && error.localizedDescription.contains(project.name),
+                            "Address error did not identify the conflicting value and instance")
+            }
+        }
         let retained = working.appendingPathComponent("project-file")
         try writePrivate("keep this file", to: retained)
         let update = ProjectDraft(name: "Renamed", folder: working.path, host: "renamed.localhost", port: 8444,
@@ -175,6 +193,105 @@ struct Smoke {
         try update([])
         try require(try String(contentsOf: file, encoding: .utf8) == manual, "Hosts cleanup changed manual entries")
         print("PASS managed .local and custom hosts, manual mappings and removal")
+    }
+
+    private static func installationFeedback(working: URL) throws {
+        let directory = working.appendingPathComponent("brew/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let brew = directory.appendingPathComponent("brew")
+        let log = working.appendingPathComponent("install/php@8.3.log")
+        let programs = Programs(prefix: directory.deletingLastPathComponent().path)
+        try writePrivate("#!/bin/sh\necho 'Error: the Homebrew prefix is not writable' >&2\nexit 1\n", to: brew)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+        do {
+            try programs.install(.php83, log: log)
+            throw Failure("A failed installation looked successful")
+        } catch {
+            try require(error.localizedDescription.contains("the Homebrew prefix is not writable"), "Install error hid the Homebrew reason")
+        }
+        try require(try String(contentsOf: log, encoding: .utf8).contains("brew install --skip-link php@8.3"), "Installation log was not saved")
+        print("PASS actionable Homebrew installation error and log")
+    }
+
+    private static func bundledIntegration(working: URL) throws {
+        let files = FileManager.default
+        let bundle = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RAVP_TEST_SERVICES"] ?? "build/RAVP.app/Contents/Resources/services")
+        let relocated = working.appendingPathComponent("RAVP Update.app/Contents/Resources/services")
+        try files.createDirectory(at: relocated.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.copyItem(at: bundle, to: relocated)
+        let prefix = working.appendingPathComponent("absent-brew").path
+        let root = working.appendingPathComponent("data space")
+        let folder = working.appendingPathComponent("Server Documents")
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        try files.createDirectory(at: folder.appendingPathComponent("nested"), withIntermediateDirectories: false)
+        let page = """
+            <?php
+            mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+            $db = new mysqli('localhost', 'root', 'root', 'app');
+            $db->query('CREATE TABLE IF NOT EXISTS notes (id INT)');
+            if (isset($_GET['write'])) { $db->query('INSERT INTO notes VALUES (1)'); }
+            echo PHP_VERSION, ':', $db->query('SELECT COUNT(*) FROM notes')->fetch_row()[0];
+            """
+        try writePrivate(page, to: folder.appendingPathComponent("index.php"))
+        let credentials = MemoryCredentials()
+        var hostnames = [String]()
+        func launch(using directory: URL) throws -> Engine {
+            try Engine(root: root, programs: Programs(prefix: prefix, bundle: directory), passwords: credentials,
+                       updateHosts: { hostnames = $0 })
+        }
+
+        func request(_ id: UUID, on engine: Engine, query: String = "") throws -> String {
+            let view = try engine.view(id)
+            let certificate = root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt")
+            let output = working.appendingPathComponent("local-response")
+            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                "--retry", "4", "--retry-all-errors", "--retry-delay", "1", "--max-time", "3",
+                "--resolve", "\(view.project.host):\(view.project.httpsPort):127.0.0.1", "--cacert", certificate.path,
+                "--output", output.path, view.address + "/" + query], errorOutput: .standardError,
+                failure: "The bundled Apache/PHP/MariaDB stack did not serve the site.")
+            return try String(contentsOf: output, encoding: .utf8)
+        }
+
+        func checkDirectoryRedirect(_ view: ProjectView) throws {
+            let headers = working.appendingPathComponent("directory-redirect")
+            let certificate = root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt")
+            try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                "--resolve", "\(view.project.host):\(view.project.httpsPort):127.0.0.1", "--cacert", certificate.path,
+                "--dump-header", headers.path, "--output", "/dev/null", view.address + "/nested"], errorOutput: .standardError,
+                failure: "The bundled Apache directory redirect failed.")
+            let lines = try String(contentsOf: headers, encoding: .utf8).split(whereSeparator: \.isNewline)
+            try require(lines.contains { $0.caseInsensitiveCompare("Location: \(view.address)/nested/") == .orderedSame },
+                        "Apache directory redirect did not retain the public HTTPS URL")
+        }
+
+        var id: UUID
+        do {
+            let first = try launch(using: bundle)
+            defer { first.stopAll() }
+            let snapshot = try first.snapshot()
+            try require(!snapshot.homebrew && snapshot.components.filter(\.bundled).count == 4 &&
+                        snapshot.components.filter(\.bundled).allSatisfy { $0.installed && $0.version != nil },
+                        "Bundled versions are missing or Homebrew was detected in the isolated prefix")
+            var options = ProjectOptions.newInstance
+            options.routing = .direct
+            let draft = ProjectDraft(name: "Bundled", folder: folder.path, host: "bundled.test", port: try ephemeralLoopbackPort(),
+                                     kind: .existing, php: true, options: options)
+            id = try first.create(draft)
+            try first.start(id)
+            try require(hostnames == ["bundled.test"], "Starting an instance did not register its local address")
+            let phpVersion = snapshot.components.first { $0.id == Runtime.bundledPHP.rawValue }?.version
+            try require(try request(id, on: first, query: "?write=1") == "\(phpVersion ?? "missing"):1", "Bundled PHP did not use the isolated database")
+            try checkDirectoryRedirect(first.view(id))
+        }
+        let updated = try launch(using: relocated)
+        defer { updated.stopAll() }
+        try updated.start(id)
+        try require(try request(id, on: updated).hasSuffix(":1"), "Replacing the application lost database contents or credentials")
+        try updated.archive(id)
+        try require(hostnames.isEmpty, "Archiving an instance did not remove its local address")
+        try updated.restore(id)
+        try require(hostnames == ["bundled.test"], "Restoring an instance did not restore its local address")
+        print("PASS relocated bundled Apache, PHP, MariaDB and HTTPS, retained database and hostname lifecycle")
     }
 
     private static func databaseIntegration(working: URL, programs: Programs, runtime: Runtime) throws {

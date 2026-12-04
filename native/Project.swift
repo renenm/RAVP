@@ -21,6 +21,9 @@ struct ProjectOptions: Codable, Equatable {
     var database: Runtime = .mariadb
     var routing: Routing = .direct
     var manageHosts = false
+
+    static let newInstance = ProjectOptions(web: .bundledApache, php: .bundledPHP, database: .bundledMariaDB,
+                                            routing: .shared, manageHosts: true)
 }
 
 struct ProjectDraft: Decodable {
@@ -48,17 +51,18 @@ struct Project: Codable, Identifiable {
     var httpsPort: Int { configuration.routing == .shared ? Routing.sharedPort : port }
     var routed: Bool { configuration.routing == .shared || configuration.web != .caddy }
     var supportsHostsMapping: Bool { !host.hasSuffix(".localhost") }
+    var managedHostname: String? { configuration.manageHosts && supportsHostsMapping ? host : nil }
     var url: URL { URL(string: "https://\(host)" + (httpsPort == Routing.sharedPort ? "" : ":\(httpsPort)"))! }
 
     init(_ draft: ProjectDraft, updating original: Project? = nil) throws {
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let host = draft.host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        let options = draft.options ?? original?.configuration ?? ProjectOptions(routing: .shared, manageHosts: true)
-        guard !name.isEmpty, name.count <= 80 else { throw Failure("Enter a project name of up to 80 characters.") }
+        let options = draft.options ?? original?.configuration ?? .newInstance
+        guard !name.isEmpty, name.count <= 80 else { throw Failure("Enter an instance name of up to 80 characters.") }
         guard host.utf8.count <= 253, labels.count > 1, labels.last?.range(of: "^[a-z]", options: .regularExpression) != nil,
               labels.allSatisfy({ $0.range(of: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", options: .regularExpression) != nil }) else {
-            throw Failure("Enter a hostname such as my-site.local, without a scheme or port.")
+            throw Failure("Enter a hostname such as my-site.test, without https:// or a port.")
         }
         let customPort = (1024...65535).contains(draft.port)
         guard options.routing == .shared || customPort else { throw Failure("Choose an HTTPS port between 1024 and 65535.") }
@@ -67,17 +71,17 @@ struct Project: Codable, Identifiable {
         guard draft.folder.hasPrefix("/"), folder.path != "/",
               folder.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
               FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw Failure("Select an existing document root.")
+            throw Failure("Choose an existing folder to serve.")
         }
         guard options.web.kind == .web, options.php.kind == .php, options.database.kind == .database else {
-            throw Failure("Choose a runtime in each matching category.")
+            throw Failure("Choose a web server, PHP version and database version.")
         }
         if let original {
             guard original.kind == draft.kind, original.kind != .wordpress || original.folder == folder.path else {
-                throw Failure("The type and document root of a managed WordPress project are fixed.")
+                throw Failure("A WordPress instance stays in the folder where it was installed.")
             }
             guard original.configuration.database == options.database else {
-                throw Failure("The database runtime is fixed for an existing project.")
+                throw Failure("The database version is fixed for an existing instance.")
             }
         }
         self.id = original?.id ?? UUID()
@@ -86,7 +90,7 @@ struct Project: Codable, Identifiable {
         self.host = host
         self.port = customPort ? draft.port : 8443
         self.kind = draft.kind
-        self.php = draft.kind == .wordpress || draft.php
+        self.php = (original == nil && draft.kind != .staticSite) || draft.kind == .wordpress || draft.php
         self.database = original.map(\.database) ?? .initial
         self.options = options
         self.archived = original?.archived
