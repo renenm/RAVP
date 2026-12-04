@@ -11,7 +11,7 @@ stage="$(mktemp -d "${TMPDIR:-/tmp}/ravp-release.XXXXXX")"
 mounted=""
 cleanup() {
   if [[ -n "$mounted" ]]; then
-    hdiutil detach "$mounted" >/dev/null || return
+    /usr/sbin/diskutil eject "$mounted" >/dev/null || return
   fi
   rm -rf "$stage"
 }
@@ -50,11 +50,11 @@ if [[ "${1:-}" != "--zip-only" ]]; then
   fi
   hdiutil verify "$stage/$name.dmg"
   mkdir "$stage/verify"
-  hdiutil attach -readonly -nobrowse -mountpoint "$stage/verify" "$stage/$name.dmg"
+  /usr/sbin/diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$stage/verify" "$stage/$name.dmg"
   mounted="$stage/verify"
   [[ "$(readlink "$mounted/Applications")" == "/Applications" ]]
   codesign --verify --deep --strict "$mounted/RAVP.app"
-  hdiutil detach "$mounted" >/dev/null
+  /usr/sbin/diskutil eject "$mounted" >/dev/null
   mounted=""
   artifacts+=("$name.dmg")
 fi

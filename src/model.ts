@@ -1,5 +1,8 @@
 export type ComponentKind = 'web' | 'php' | 'database';
-export type Component = { id: string; name: string; version?: string; kind: ComponentKind; installed: boolean; bundled: boolean };
+export type ComponentChange = { action: 'install' | 'update' | 'switchSource'; formula: string;
+  target: { release: string; revision: number }; reason?: string; needsHomebrewWrite: boolean };
+export type Component = { id: string; name: string; version?: string; kind: ComponentKind; installed: boolean; bundled: boolean;
+  formula?: string; latest?: string; retired?: boolean; change?: ComponentChange };
 export type Theme = 'system' | 'light' | 'dark';
 
 export type InstanceOptions = {
@@ -28,7 +31,8 @@ export type Instance = Omit<Draft, 'options'> & {
 };
 
 export type InstanceView = { project: Instance; address: string; running: boolean; trusted: boolean; socket?: string };
-export type Snapshot = { projects: InstanceView[]; components: Component[]; homebrew: boolean; defaults: InstanceOptions };
+export type Snapshot = { projects: InstanceView[]; components: Component[]; homebrew: boolean;
+  homebrewPermissionProblem?: string; catalogCheckedAt?: string; defaults: InstanceOptions };
 export type DatabaseEdit = { id: string; name: string; user: string; password?: string };
 
 declare global {
@@ -54,9 +58,10 @@ export function errorMessage(error: unknown) {
 }
 
 export function componentLabel(component: Component) {
-  if (!component.version) return component.name;
+  const version = component.version ?? component.latest;
+  if (!version) return component.name;
   const name = component.name.replace(/ \d+(?:\.\d+)*$/, '');
-  return `${name} ${component.version}`;
+  return `${name} ${version}`;
 }
 
 export function hostFor(name: string, instances: InstanceView[]) {

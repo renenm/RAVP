@@ -40,6 +40,7 @@ struct Database {
         if !FileManager.default.fileExists(atPath: dataDirectory.path) {
             try initialize(settings)
         }
+        try rememberRuntimeVersion()
         let process = try launch(data: dataDirectory)
         do {
             try ready(process, user: admin, password: administratorPassword())
@@ -48,6 +49,22 @@ struct Database {
             Command.stop(process)
             throw error
         }
+    }
+
+    func rememberRuntimeVersion() throws {
+        guard FileManager.default.fileExists(atPath: dataDirectory.path) else { return }
+        let file = paths.databaseVersion(for: runtime)
+        let previous = (try? String(contentsOf: file, encoding: .utf8)).flatMap { PackageVersion($0) }
+        guard let current = programs.version(runtime).flatMap({ PackageVersion($0) }) else {
+            if previous != nil { throw Failure("RAVP could not verify the installed \(runtime.label) version for this database.") }
+            return
+        }
+        if let previous {
+            guard Runtime.releaseSeries(previous.release) == Runtime.releaseSeries(current.release), current >= previous else {
+                throw Failure("This database uses \(runtime.family.name) \(previous.release). Install a compatible version from the same series before starting it.")
+            }
+        }
+        if current != previous { try writePrivate(current.release, to: file) }
     }
 
     private func launch(data: URL) throws -> Process {
@@ -74,7 +91,7 @@ struct Database {
         // The MariaDB shell initializer splits --basedir and additional flags on spaces.
         let directory = URL(fileURLWithPath: programs.directory(runtime), isDirectory: true)
         let args = ["--no-defaults", "--basedir=\(runtime.isMySQL ? directory.path : ".")", "--datadir=\(staged.path)"]
-        let script = runtime == .bundledMariaDB ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"
+        let script = programs.isBundled(runtime) ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"
         let initializer = runtime.isMySQL ? server : programs.executable(runtime, script)
         let initialize = runtime.isMySQL ? ["--initialize-insecure", "--tmpdir=\(working.path)"] : [
             "--auth-root-authentication-method=normal", "--skip-test-db", "--skip-networking"

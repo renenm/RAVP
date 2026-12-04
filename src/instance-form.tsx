@@ -1,5 +1,4 @@
 import { componentGroups, componentLabel, type ComponentKind, type Draft, type Instance, type Snapshot } from './model';
-import { availableComponents } from './settings';
 import { Dialog, Feedback, Field, Symbol } from './ui';
 
 export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, onClose, pickFolder, openComponents, save }: {
@@ -8,7 +7,6 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
   onClose: () => void; pickFolder: () => void; openComponents: () => void; save: () => void;
 }) {
   const { options } = draft;
-  const components = availableComponents(snapshot);
   const needsDatabase = !editing || !!editing.database;
   const selected = [options.web, ...(draft.php ? [options.php] : []), ...(needsDatabase ? [options.database] : [])];
   const missing = snapshot.components.filter((item) => selected.includes(item.id) && !item.installed);
@@ -16,8 +14,8 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
   const canDisablePHP = !!editing && editing.kind !== 'wordpress';
 
   function componentSelect(kind: ComponentKind, fixed = false) {
-    const choices = components.filter((item) => item.kind === kind);
-    const placeholder = choices.length === 0 || !choices.some((item) => item.id === options[kind]);
+    const choices = snapshot.components.filter((item) => item.kind === kind && (item.installed || item.id === options[kind]));
+    const placeholder = !choices.some((item) => item.id === options[kind]);
     return <Field label={componentGroups[kind]}>
       <select value={kind === 'php' && !draft.php ? '' : options[kind]} disabled={fixed}
         onChange={(event) => {
@@ -28,7 +26,7 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
         {kind === 'php' && canDisablePHP && <option value="">Static files only</option>}
         {placeholder && <option value={options[kind]}>{snapshot.components.find(({ id }) => id === options[kind])?.name ?? 'Loading…'}</option>}
         {choices.map((item) => <option key={item.id} value={item.id}>
-          {componentLabel(item)}{item.bundled ? ' · Included' : item.installed ? '' : ' · Install required'}
+          {componentLabel(item)} · {item.installed ? (item.bundled ? 'RAVP' : 'Homebrew') : 'Not installed'}
         </option>)}
       </select>
     </Field>;
@@ -71,6 +69,7 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
                 {componentSelect('php')}
                 {needsDatabase && componentSelect('database', !!editing)}
               </div>
+              {missing.length === 0 && <button className="ghost" type="button" onClick={openComponents}>Manage Components…</button>}
             </div>
           </details>
           {missing.length > 0 && <div className="settings-note">

@@ -51,6 +51,7 @@ struct Smoke {
         try wordpressInstallation(working: working)
         try projectLifecycle(working: working, legacy: one)
         try hostsFile(working: working)
+        try componentCatalog(working: working)
         try installationFeedback(working: working)
         let prefix = ProcessInfo.processInfo.environment["RAVP_TEST_HOMEBREW_PREFIX"] ?? "/opt/homebrew"
         let programs = Programs(prefix: prefix)
@@ -202,6 +203,102 @@ struct Smoke {
                         failure: "Hosts update was rejected.")
     }
 
+    private static func componentCatalog(working: URL) throws {
+        let files = FileManager.default
+        let fixture = """
+            [
+              {"name":"php","tap":"homebrew/core","aliases":["php@9.1","php@8.2"],"versions":{"stable":"9.1.1"},"revision":0,"deprecated":false,"disabled":false},
+              {"name":"php@8.1","tap":"homebrew/core","aliases":[],"versions":{"stable":"8.1.34"},"revision":0,"deprecated":true,"disabled":false},
+              {"name":"php@7.0","tap":"example/tap","aliases":[],"versions":{"stable":"7.0.1"},"revision":0,"deprecated":false,"disabled":false},
+              {"name":"caddy","tap":"homebrew/core","aliases":[],"versions":{"stable":"2.11.9"},"revision":1,"deprecated":false,"disabled":false}
+            ]
+            """
+        let catalog = try HomebrewCatalog.parse(Data(fixture.utf8))
+        let ids = Set(catalog.packages.map(\.formula.rawValue))
+        try require(ids == ["php", "php@9.1", "php@8.1", "caddy"], "Catalog accepted an invalid series alias or lost a supported series")
+        let series = Runtime(rawValue: "php@9.1")!
+        let decoded = try JSONDecoder().decode(Runtime.self, from: JSONEncoder().encode(series))
+        try require(decoded == series && Runtime(rawValue: "mysql@8.4")?.isMySQL == true, "Runtime IDs no longer round-trip")
+
+        let root = working.appendingPathComponent("components")
+        let prefix = root.appendingPathComponent("homebrew")
+        let bundle = root.appendingPathComponent("bundle")
+        let bin = bundle.appendingPathComponent("caddy/bin")
+        try files.createDirectory(at: bin, withIntermediateDirectories: true)
+        try writePrivate("2.11.8\n", to: bin.deletingLastPathComponent().appendingPathComponent("VERSION"))
+        let bundled = bin.appendingPathComponent("caddy")
+        try writePrivate("#!/bin/sh\nexit 0\n", to: bundled)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bundled.path)
+
+        let opt = prefix.appendingPathComponent("opt")
+        let keg = prefix.appendingPathComponent("Cellar/caddy/2.11.9_1")
+        try files.createDirectory(at: opt, withIntermediateDirectories: true)
+        try files.createDirectory(at: keg.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try files.copyItem(at: bundled, to: keg.appendingPathComponent("bin/caddy"))
+        try files.createSymbolicLink(at: opt.appendingPathComponent("caddy"), withDestinationURL: keg)
+
+        for version in ["9.1.0", "9.1.1"] {
+            let sbin = prefix.appendingPathComponent("Cellar/php@9.1/\(version)/sbin")
+            try files.createDirectory(at: sbin, withIntermediateDirectories: true)
+            try files.copyItem(at: bundled, to: sbin.appendingPathComponent("php-fpm"))
+        }
+        let phpKeg = prefix.appendingPathComponent("Cellar/php@9.1/9.1.0")
+        try files.createSymbolicLink(at: opt.appendingPathComponent("php@9.1"), withDestinationURL: phpKeg)
+        try files.createSymbolicLink(at: opt.appendingPathComponent("php@8.2"), withDestinationURL: phpKeg)
+        let brew = prefix.appendingPathComponent("bin/brew")
+        try files.createDirectory(at: brew.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try writePrivate("""
+            #!/bin/sh
+            set -eu
+            [ "$*" = "install --formula --skip-link homebrew/core/php@9.1" ]
+            [ "$HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK" = 1 ]
+            cd "${0%/*}/.."
+            /bin/ln -sfn '../Cellar/php@9.1/9.1.1' 'opt/php@9.1'
+            """ + "\n", to: brew)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
+
+        let programs = Programs(prefix: prefix.path, bundle: bundle)
+        try require(!programs.has(Runtime(rawValue: "php@8.2")!), "A Homebrew alias pointing to a different PHP series was treated as installed")
+        try writePrivate(String(decoding: try JSONEncoder().encode(catalog), as: UTF8.self), to: root.appendingPathComponent("homebrew-catalog.json"))
+        do {
+            let engine = try Engine(root: root, programs: programs, passwords: MemoryCredentials())
+            let before = try engine.snapshot()
+            let caddy = before.components.first { $0.id == "caddy" }
+            try require(caddy?.version == "2.11.8" && caddy?.change?.action == .switchSource, "An installed Homebrew package switched the default implicitly")
+            try require(before.components.contains { $0.id == "php@9.1" && $0.change?.action == .update } &&
+                        !before.components.contains { $0.id == "php@8.1" }, "Catalog exposed a retired series or hid a new one")
+            try engine.install(series)
+            try require(try engine.snapshot().components.contains { $0.id == "php@9.1" && $0.version == "9.1.1" && $0.change == nil },
+                        "Updating PHP did not select the new package version")
+            try engine.install(.caddy)
+        }
+        let reopened = try Engine(root: root, programs: programs, passwords: MemoryCredentials())
+        let caddy = try reopened.snapshot().components.first { $0.id == "caddy" }
+        try require(caddy?.version == "2.11.9" && caddy?.bundled == false && caddy?.change == nil,
+                    "Homebrew selection or version was lost when the engine reopened")
+
+        let mariaDB = bundle.appendingPathComponent("mariadb")
+        try files.createDirectory(at: mariaDB, withIntermediateDirectories: false)
+        let sqlVersion = mariaDB.appendingPathComponent("VERSION")
+        try writePrivate("11.8.10\n", to: sqlVersion)
+        let project = try Project(ProjectDraft(name: "SQL version", folder: working.path, host: "version.localhost", port: 8443,
+                                               kind: .existing, php: true))
+        let paths = ProjectPaths(root: root.appendingPathComponent("sql-version"))
+        try files.createDirectory(at: paths.databaseDirectory(for: .bundledMariaDB), withIntermediateDirectories: true)
+        let recorded = paths.databaseVersion(for: .bundledMariaDB)
+        try writePrivate("11.8.9", to: recorded)
+        let database = Database(programs: programs, secrets: MemoryCredentials(), project: project, paths: paths)
+        try database.rememberRuntimeVersion()
+        try require(try String(contentsOf: recorded, encoding: .utf8) == "11.8.10", "A database patch could not advance its version")
+        for version in ["11.8.9", "12.3.1"] {
+            try writePrivate(version + "\n", to: sqlVersion)
+            try rejects("Existing database accepted an incompatible version", containing: "This database uses MariaDB 11.8.10") {
+                try database.rememberRuntimeVersion()
+            }
+        }
+        print("PASS Homebrew series discovery, runtime IDs, and persistent component source selection")
+    }
+
     private static func installationFeedback(working: URL) throws {
         let directory = working.appendingPathComponent("brew/bin", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -210,13 +307,19 @@ struct Smoke {
         let programs = Programs(prefix: directory.deletingLastPathComponent().path)
         try writePrivate("#!/bin/sh\necho 'Error: the Homebrew prefix is not writable' >&2\nexit 1\n", to: brew)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brew.path)
-        do {
-            try programs.install(.php83, log: log)
-            throw Failure("A failed installation looked successful")
-        } catch {
-            try require(error.localizedDescription.contains("the Homebrew prefix is not writable"), "Install error hid the Homebrew reason")
+        let version = PackageVersion("8.3.40")!
+        try rejects("Install error hid the Homebrew reason", containing: "the Homebrew prefix is not writable") {
+            try programs.install(.php83, version: version, log: log)
         }
-        try require(try String(contentsOf: log, encoding: .utf8).contains("brew install --skip-link php@8.3"), "Installation log was not saved")
+        try require(try String(contentsOf: log, encoding: .utf8).contains("brew install --formula --skip-link homebrew/core/php@8.3"),
+                    "Installation log was not saved or the formula was not pinned to Homebrew Core")
+        let locks = working.appendingPathComponent("brew/var/homebrew/locks")
+        try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locks.path)
+        try rejects("A non-writable lock directory was passed to Homebrew", containing: "cannot write to \(locks.path)") {
+            try programs.install(.php83, version: version, log: log)
+        }
+        try require(try !String(contentsOf: log, encoding: .utf8).contains("Error: the Homebrew prefix"), "Homebrew ran after a permission preflight failure")
         print("PASS actionable Homebrew installation error and log")
     }
 
@@ -342,6 +445,7 @@ struct Smoke {
         let freeDraft = try caddyDraft("free.test")
         let free = try updated.create(freeDraft)
         try updated.start(free)
+        try require(!files.fileExists(atPath: caddySite.appendingPathComponent("index.php").path), "Welcome page shadowed an existing HTML index")
         try updated.archive(taken)
         try rejects("A manual hostname conflict allowed the instance to be restored") { try updated.restore(taken) }
         try updated.edit(ProjectEdit(id: taken, draft: caddyDraft("fixed.test")))
@@ -370,6 +474,16 @@ struct Smoke {
         try updated.start(free)
         try require(try request(free, on: updated, path: "/docs/") == "Docs", "Selecting the moved folder did not recover the site")
         print("PASS Caddy HTML and PHP index routing, missing folder detection and folder recovery")
+
+        let welcomeFolder = working.appendingPathComponent("Welcome Site")
+        try files.createDirectory(at: welcomeFolder, withIntermediateDirectories: false)
+        let welcome = try updated.create(ProjectDraft(name: "Shop <test>", folder: welcomeFolder.path, host: "welcome.localhost",
+                                                       port: try ephemeralLoopbackPort(), kind: .existing, php: true, options: options))
+        try updated.start(welcome)
+        let body = try request(welcome, on: updated)
+        try require(body.contains("Server created successfully") && body.contains("Shop &lt;test&gt;") &&
+                    body.contains("welcome.localhost") && body.contains("PHP Version"), "Welcome page did not serve its banner and PHP diagnostics")
+        print("PASS PHP welcome page and existing document-root preservation")
     }
 
     private static func databaseIntegration(working: URL, programs: Programs, runtime: Runtime) throws {

@@ -80,7 +80,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
             return
         }
         if method == "openHomebrew" {
-            NSWorkspace.shared.open(URL(string: "https://brew.sh/")!)
+            let help = data["permissions"] as? Bool == true ? "https://docs.brew.sh/Support-Tiers" : "https://brew.sh/"
+            NSWorkspace.shared.open(URL(string: help)!)
             replyHandler(true, nil)
             return
         }
@@ -136,6 +137,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDeleg
                     try self.engine.changeDatabase(decoder.decode(DatabaseEdit.self, from: payload))
                 case "editProject":
                     try self.engine.edit(decoder.decode(ProjectEdit.self, from: payload))
+                case "refreshComponents":
+                    try self.engine.refreshComponents()
                 case "install":
                     try self.engine.install(decoder.decode(RuntimeInstall.self, from: payload).formula)
                 case "installLog":

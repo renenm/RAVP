@@ -3,132 +3,227 @@ import Darwin
 
 enum RuntimeKind: String, Encodable { case web, php, database }
 
-enum Runtime: String, Codable, CaseIterable {
-    case bundledApache = "bundled-apache"
-    case bundledPHP = "bundled-php"
-    case bundledMariaDB = "bundled-mariadb"
+enum RuntimeFamily: String, CaseIterable {
     case caddy, nginx, httpd, php, mariadb, mysql
-    case php84 = "php@8.4"
-    case php83 = "php@8.3"
-    case php82 = "php@8.2"
-    case mariadb118 = "mariadb@11.8"
-    case mariadb123 = "mariadb@12.3"
-    case mysql84 = "mysql@8.4"
 
     var kind: RuntimeKind {
         switch self {
-        case .bundledApache, .caddy, .nginx, .httpd: return .web
-        case .bundledPHP, .php, .php84, .php83, .php82: return .php
-        case .bundledMariaDB, .mariadb, .mariadb118, .mariadb123, .mysql, .mysql84: return .database
+        case .caddy, .nginx, .httpd: return .web
+        case .php: return .php
+        case .mariadb, .mysql: return .database
         }
     }
 
-    var label: String {
+    var name: String {
         switch self {
         case .caddy: return "Caddy"
         case .nginx: return "Nginx"
-        case .bundledApache, .httpd: return "Apache"
-        case .bundledPHP: return "PHP 8.4"
+        case .httpd: return "Apache"
         case .php: return "PHP"
-        case .php84: return "PHP 8.4"
-        case .php83: return "PHP 8.3"
-        case .php82: return "PHP 8.2"
-        case .bundledMariaDB, .mariadb118: return "MariaDB 11.8"
         case .mariadb: return "MariaDB"
-        case .mariadb123: return "MariaDB 12.3"
         case .mysql: return "MySQL"
-        case .mysql84: return "MySQL 8.4"
         }
     }
+}
 
-    var bundledDirectory: String? {
-        switch self {
-        case .bundledApache: return "httpd"
-        case .bundledPHP: return "php"
-        case .bundledMariaDB: return "mariadb"
-        case .caddy: return "caddy"
-        default: return nil
+struct Runtime: RawRepresentable, Codable, Hashable {
+    let rawValue: String
+    let family: RuntimeFamily
+    let series: String?
+
+    init?(rawValue: String) {
+        let parts = rawValue.split(separator: "@", omittingEmptySubsequences: false)
+        guard rawValue.utf8.count <= 32, parts.count == 1 || parts.count == 2, let first = parts.first else { return nil }
+        switch first {
+        case "bundled-apache": family = .httpd
+        case "bundled-php": family = .php
+        case "bundled-mariadb": family = .mariadb
+        default:
+            guard let family = RuntimeFamily(rawValue: String(first)) else { return nil }
+            self.family = family
         }
+        if parts.count == 2 {
+            guard !first.hasPrefix("bundled-"), family.kind != .web,
+                  parts[1].range(of: #"\A[0-9]{1,3}\.[0-9]{1,3}\z"#, options: .regularExpression) != nil else { return nil }
+            series = String(parts[1])
+        } else { series = nil }
+        self.rawValue = rawValue
     }
 
-    var webExecutable: String { self == .bundledApache ? "httpd" : rawValue }
+    private init(_ id: String) { self.init(rawValue: id)! }
 
-    var isMySQL: Bool { self == .mysql || self == .mysql84 }
+    static let bundledApache = Runtime("bundled-apache")
+    static let bundledPHP = Runtime("bundled-php")
+    static let bundledMariaDB = Runtime("bundled-mariadb")
+    static let caddy = Runtime("caddy")
+    static let nginx = Runtime("nginx")
+    static let httpd = Runtime("httpd")
+    static let php = Runtime("php")
+    static let mariadb = Runtime("mariadb")
+    static let mysql84 = Runtime("mysql@8.4")
+    static let php84 = Runtime("php@8.4")
+    static let php83 = Runtime("php@8.3")
+    static let defaults: [Runtime] = [.bundledApache, .bundledPHP, .bundledMariaDB, .caddy]
+
+    var kind: RuntimeKind { family.kind }
+    var label: String { family.name + (series.map { " \($0)" } ?? "") }
+    var canBeBundled: Bool { rawValue.hasPrefix("bundled-") || self == .caddy }
+    var isFormula: Bool { !rawValue.hasPrefix("bundled-") }
+    var webExecutable: String { family.rawValue }
+    var isMySQL: Bool { family == .mysql }
     var databaseServer: String { isMySQL ? "mysqld" : "mariadbd" }
     var databaseClient: String { isMySQL ? "mysql" : "mariadb" }
     var databaseDump: String { isMySQL ? "mysqldump" : "mariadb-dump" }
 
-    var executables: [String] {
+    func executables(bundled: Bool) -> [String] {
         switch kind {
         case .web: return ["bin/\(webExecutable)"]
         case .php: return ["sbin/php-fpm"]
         case .database:
             let clients = [databaseServer, databaseClient, databaseDump].map { "bin/\($0)" }
-            return isMySQL ? clients : clients + [self == .bundledMariaDB ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"]
+            return isMySQL ? clients : clients + [bundled ? "scripts/mariadb-install-db" : "bin/mariadb-install-db"]
         }
+    }
+
+    static func releaseSeries(_ version: String) -> String? {
+        let parts = version.split(separator: ".")
+        return parts.count >= 2 ? parts.prefix(2).joined(separator: ".") : nil
     }
 }
 
 struct Programs {
     var prefix = "/opt/homebrew"
     var bundle = Bundle.main.resourceURL?.appendingPathComponent("services", isDirectory: true)
+    var runtimeSources: URL?
 
     private var brew: String { "\(prefix)/bin/brew" }
     var hasHomebrew: Bool { usable(brew) }
 
-    func isBundled(_ runtime: Runtime) -> Bool {
-        guard runtime == .caddy else { return runtime.bundledDirectory != nil }
-        return bundle.map { usable($0.appendingPathComponent("caddy/bin/caddy").path) } ?? false
+    var homebrewPermissionProblem: String? {
+        guard hasHomebrew else { return nil }
+        let files = FileManager.default
+        for path in [prefix, "\(prefix)/Cellar", "\(prefix)/opt", "\(prefix)/var", "\(prefix)/var/homebrew", "\(prefix)/var/homebrew/locks"]
+            where files.fileExists(atPath: path) && !files.isWritableFile(atPath: path) {
+            let owner = (try? files.attributesOfItem(atPath: path))?[.ownerAccountName] as? String
+            let action = owner.map { $0 == NSUserName() ? "Repair this Homebrew installation’s permissions." :
+                "Run Homebrew as the owning account (\($0)) to install or update packages." } ?? "Check this Homebrew installation’s permissions."
+            return "The account \(NSUserName()) cannot write to \(path). \(action)"
+        }
+        return nil
+    }
+
+    func homebrewFormula(for runtime: Runtime) -> Runtime? {
+        guard runtime.canBeBundled else { return runtime }
+        if let source = runtimeSources?.appendingPathComponent(runtime.rawValue),
+           let id = try? String(contentsOf: source, encoding: .utf8),
+           let formula = Runtime(rawValue: id), formula.isFormula, formula.family == runtime.family {
+            return formula
+        }
+        if runtime == .caddy && (bundle.map { usable($0.appendingPathComponent("caddy/bin/caddy").path) } != true) {
+            return .caddy
+        }
+        return nil
+    }
+
+    func isBundled(_ runtime: Runtime) -> Bool { homebrewFormula(for: runtime) == nil }
+
+    func replacement(for runtime: Runtime) -> Runtime? {
+        guard isBundled(runtime) else { return nil }
+        if runtime.kind == .web { return Runtime(rawValue: runtime.family.rawValue) }
+        guard let version = version(runtime), let series = Runtime.releaseSeries(version) else { return nil }
+        return Runtime(rawValue: "\(runtime.family.rawValue)@\(series)")
+    }
+
+    func useHomebrew(_ formula: Runtime, for runtime: Runtime) throws {
+        guard replacement(for: runtime) == formula, let runtimeSources else {
+            throw Failure("RAVP could not change the source of \(runtime.label).")
+        }
+        try FileManager.default.createDirectory(at: runtimeSources, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try writePrivate(formula.rawValue, to: runtimeSources.appendingPathComponent(runtime.rawValue))
     }
 
     func directory(_ runtime: Runtime) -> String {
-        if isBundled(runtime), let name = runtime.bundledDirectory {
-            return bundle?.appendingPathComponent(name).path ?? "/nonexistent/ravp/\(name)"
-        }
-        return "\(prefix)/opt/\(runtime.rawValue)"
+        if let formula = homebrewFormula(for: runtime) { return homebrewDirectory(formula) }
+        let folder = runtime.family.rawValue
+        return bundle?.appendingPathComponent(folder).path ?? "/nonexistent/ravp/\(folder)"
     }
 
     func executable(_ runtime: Runtime, _ path: String) -> String {
-        let installed = "\(directory(runtime))/\(path)"
-        if runtime == .caddy && !usable(installed) { return "\(prefix)/bin/caddy" }
-        return installed
+        if let formula = homebrewFormula(for: runtime) { return homebrewExecutable(formula, path) }
+        return "\(directory(runtime))/\(path)"
     }
 
     func has(_ runtime: Runtime) -> Bool {
-        runtime.executables.allSatisfy { usable(executable(runtime, $0)) }
+        if let formula = homebrewFormula(for: runtime) { return hasHomebrewFormula(formula) }
+        return runtime.executables(bundled: true).allSatisfy { usable(executable(runtime, $0)) }
     }
 
     func version(_ runtime: Runtime) -> String? {
-        if isBundled(runtime) {
-            let version = try? String(contentsOfFile: "\(directory(runtime))/VERSION", encoding: .utf8)
-            return version?.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let binary = URL(fileURLWithPath: executable(runtime, runtime.executables[0])).resolvingSymlinksInPath()
+        if let formula = homebrewFormula(for: runtime) { return homebrewVersion(formula)?.release }
+        let version = try? String(contentsOfFile: "\(directory(runtime))/VERSION", encoding: .utf8)
+        return version?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func homebrewDirectory(_ formula: Runtime) -> String { "\(prefix)/opt/\(formula.rawValue)" }
+
+    private func homebrewExecutable(_ formula: Runtime, _ path: String) -> String {
+        let candidate = homebrewDirectory(formula) + "/" + path
+        return formula == .caddy && !usable(candidate) ? "\(prefix)/bin/caddy" : candidate
+    }
+
+    func homebrewVersion(_ formula: Runtime) -> PackageVersion? {
+        let path = homebrewExecutable(formula, formula.executables(bundled: false)[0])
+        guard usable(path) else { return nil }
+        let binary = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let keg = binary.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-        guard let range = keg.range(of: #"^\d+(?:\.\d+)+"#, options: .regularExpression) else { return nil }
-        return String(keg[range])
+        return PackageVersion(keg)
+    }
+
+    func hasHomebrewFormula(_ formula: Runtime) -> Bool {
+        if let series = formula.series,
+           homebrewVersion(formula).flatMap({ Runtime.releaseSeries($0.release) }) != series { return false }
+        return formula.executables(bundled: false).allSatisfy { usable(homebrewExecutable(formula, $0)) }
+    }
+
+    func installedFormulae() -> [Runtime] {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: "\(prefix)/opt")) ?? []
+        let installed = entries.compactMap(Runtime.init(rawValue:)).filter { $0.isFormula && hasHomebrewFormula($0) }
+        func keg(_ formula: Runtime) -> URL { URL(fileURLWithPath: homebrewDirectory(formula)).resolvingSymlinksInPath() }
+        let versionedKegs = Set(installed.filter { $0.series != nil }.map(keg))
+        return installed.filter { $0.series != nil || !versionedKegs.contains(keg($0)) }
     }
 
     func usable(_ path: String) -> Bool { FileManager.default.isExecutableFile(atPath: path) }
 
-    func install(_ runtime: Runtime, log: URL) throws {
-        if has(runtime) { return }
-        guard !isBundled(runtime) else { throw Failure("Reinstall RAVP to restore \(runtime.label).") }
-        guard hasHomebrew else { throw Failure("Install Homebrew to add \(runtime.label).") }
-        let formula = runtime.rawValue
-        let flags = ["--skip-link"] + (runtime.kind == .database ? ["--skip-post-install"] : [])
+    func install(_ formula: Runtime, version: PackageVersion, log: URL) throws {
+        if hasHomebrewFormula(formula), let installed = homebrewVersion(formula) {
+            if formula.kind == .database && Runtime.releaseSeries(installed.release) != Runtime.releaseSeries(version.release) {
+                throw Failure("Homebrew reports a different database series for \(formula.label). Refresh the component catalog.")
+            }
+            if installed >= version { return }
+        }
+        guard hasHomebrew else { throw Failure("Install Homebrew to add \(formula.label).") }
+        let flags = ["--formula", "--skip-link"] + (formula.kind == .database ? ["--skip-post-install"] : [])
+        let args = ["install"] + flags + ["homebrew/core/\(formula.rawValue)"]
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        try writePrivate("$ brew install \((flags + [formula]).joined(separator: " "))\n", to: log)
+        try writePrivate("$ brew \(args.joined(separator: " "))\n", to: log)
         let output = try FileHandle(forWritingTo: log)
         defer { try? output.close() }
         try output.seekToEnd()
         do {
-            try Command.run(brew, ["install"] + flags + [formula], timeout: 900, environment: [
-                "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_COLOR": "1"
-            ], output: output, errorOutput: output, failure: "Homebrew could not install \(runtime.label).")
-            guard has(runtime) else {
-                throw Failure("Homebrew finished but RAVP could not find \(runtime.label) in \(directory(runtime)).")
+            if let problem = homebrewPermissionProblem { throw Failure(problem) }
+            try Command.run(brew, args, timeout: 900, environment: [
+                "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_COLOR": "1",
+                "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1", "HOMEBREW_NO_AUTO_UPDATE": "1",
+                "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_NO_ASK": "1"
+            ], output: output, errorOutput: output, failure: "Homebrew could not install \(formula.label).")
+            guard hasHomebrewFormula(formula), let installed = homebrewVersion(formula), installed >= version else {
+                throw Failure("Homebrew did not provide \(formula.label) \(version.release). Check the Homebrew output and refresh the component catalog.")
+            }
+            if formula.kind == .database && Runtime.releaseSeries(installed.release) != Runtime.releaseSeries(version.release) {
+                throw Failure("Homebrew installed a different database series. Refresh the component catalog for its current version.")
             }
         } catch {
             let input = try FileHandle(forReadingFrom: log)

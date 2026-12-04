@@ -10,6 +10,7 @@ import './style.scss';
 
 const empty: Snapshot = { projects: [], components: [], homebrew: false, defaults: defaultOptions };
 const startMessage = 'Starting instance… Approve the macOS prompt if it appears.';
+const catalogMessage = 'Checking Homebrew…';
 type Action = 'start' | 'stop' | 'trust' | 'open' | 'logs' | 'showFolder' | 'archive' | 'restore';
 type Editor = { draft: Draft; id?: string; nameEdited?: boolean; hostEdited?: boolean };
 
@@ -22,6 +23,7 @@ function App() {
   const [editor, setEditor] = useState<Editor | null>(null);
   const [settings, setSettings] = useState<SettingsPane | null>(null);
   const [installation, setInstallation] = useState<Installation | null>(null);
+  const [catalogError, setCatalogError] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -183,16 +185,24 @@ function App() {
     }, onError);
   }
 
+  function refreshComponents() {
+    void perform(catalogMessage, async () => { setSnapshot(await invoke<Snapshot>('refreshComponents')); }, setCatalogError);
+  }
+
   function install(item: Component) {
-    void perform(`Installing ${componentLabel(item)}…`, async () => {
-      setInstallation({ id: item.id, busy: true });
+    const operation = item.change?.action;
+    if (!operation) return;
+    const verb = { install: 'Installing', update: 'Updating', switchSource: 'Switching' }[operation];
+    void perform(`${verb} ${componentLabel(item)}…`, async () => {
+      setInstallation({ id: item.id, action: operation, busy: true });
       try {
         const result = await invoke<Snapshot>('install', { formula: item.id });
         setSnapshot(result);
         const installed = result.components.find(({ id }) => id === item.id);
-        setInstallation({ id: item.id, busy: false, notice: `${componentLabel(installed ?? item)} installed.` });
+        const status = { install: 'installed', update: 'updated', switchSource: 'now uses Homebrew' }[operation];
+        setInstallation({ id: item.id, action: operation, busy: false, notice: `${componentLabel(installed ?? item)} ${status}.` });
       } catch (reason) {
-        setInstallation({ id: item.id, busy: false, error: errorMessage(reason) });
+        setInstallation({ id: item.id, action: operation, busy: false, error: errorMessage(reason) });
       }
     });
   }
@@ -252,8 +262,10 @@ function App() {
     {settings ? <Settings snapshot={snapshot} pane={settings} setPane={setSettings} theme={theme}
       setTheme={(value) => void changeTheme(value)} installation={installation} busy={!!busy}
       onClose={() => setSettings(null)} install={install}
+      refresh={refreshComponents} catalogBusy={busy === catalogMessage} catalogError={catalogError}
       showLog={(item) => { void invoke('installLog', { formula: item.id }).catch((reason: unknown) => setError(errorMessage(reason))); }}
-      openHomebrew={() => { void invoke('openHomebrew').catch((reason: unknown) => setError(errorMessage(reason))); }} />
+      openHomebrew={() => { void invoke('openHomebrew', { permissions: !!snapshot.homebrewPermissionProblem })
+        .catch((reason: unknown) => setError(errorMessage(reason))); }} />
       : editor && <InstanceForm draft={editor.draft} editing={editing} snapshot={snapshot} busy={busy} error={error}
         onChange={(draft, field) => changeDraft(editor, draft, field)} onClose={closeEditor} pickFolder={() => changeFolder(editor)}
         openComponents={() => setSettings('components')} save={() => save(editor)} />}

@@ -6,25 +6,9 @@ struct Snapshot: Encodable {
     let projects: [ProjectView]
     let components: [RuntimeOption]
     let homebrew: Bool
+    let homebrewPermissionProblem: String?
+    let catalogCheckedAt: String?
     let defaults: ProjectOptions
-}
-
-struct RuntimeOption: Encodable {
-    let id: String
-    let name: String
-    let kind: RuntimeKind
-    let version: String?
-    let installed: Bool
-    let bundled: Bool
-
-    init(_ runtime: Runtime, programs: Programs) {
-        id = runtime.rawValue
-        name = runtime.label
-        kind = runtime.kind
-        installed = programs.has(runtime)
-        version = installed ? programs.version(runtime) : nil
-        bundled = programs.isBundled(runtime)
-    }
 }
 
 struct ProjectView: Encodable {
@@ -77,6 +61,8 @@ final class Engine {
     private let router: Router
     private let updateHosts: ([String], String?) throws -> Void
     private var running: [UUID: ServiceSet] = [:]
+    private var componentCatalog: HomebrewCatalog?
+    private var catalogFile: URL { root.appendingPathComponent("homebrew-catalog.json") }
 
     init(root customRoot: URL? = nil, programs: Programs = Programs(), passwords: any Credentials = Passwords(),
          authorizeStandardPorts: @escaping StandardPorts.Authorize = StandardPorts.authorize,
@@ -88,6 +74,8 @@ final class Engine {
                                                       appropriateFor: nil, create: true)
             root = support.appendingPathComponent("RAVP", isDirectory: true)
         }
+        var programs = programs
+        programs.runtimeSources = root.appendingPathComponent("Runtime Sources", isDirectory: true)
         self.programs = programs
         self.passwords = passwords
         self.updateHosts = updateHosts
@@ -102,19 +90,24 @@ final class Engine {
         }
         lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         store = try ProjectStore(url: root.appendingPathComponent("projects.sqlite"))
+        if let data = try? Data(contentsOf: catalogFile) {
+            componentCatalog = try? JSONDecoder().decode(HomebrewCatalog.self, from: data)
+        }
     }
 
     func snapshot() throws -> Snapshot {
         reapStoppedProjects()
-        let views = try store.list().map { project in
+        let projects = try store.list()
+        let views = projects.map { project in
             let paths = paths(project)
             let started = running[project.id] != nil
             return ProjectView(project: project, address: project.url.absoluteString,
                                running: started, trusted: started && certificateIsTrusted(project),
                                socket: project.database.map { _ in paths.dbSocket.path }, logs: paths.root.path)
         }
-        return Snapshot(projects: views, components: Runtime.allCases.map { RuntimeOption($0, programs: programs) },
-                        homebrew: programs.hasHomebrew, defaults: .newInstance)
+        return Snapshot(projects: views, components: runtimeOptions(projects), homebrew: programs.hasHomebrew,
+                        homebrewPermissionProblem: programs.homebrewPermissionProblem,
+                        catalogCheckedAt: componentCatalog.map { ISO8601DateFormatter().string(from: $0.checkedAt) }, defaults: .newInstance)
     }
 
     func create(_ draft: ProjectDraft) throws -> UUID {
@@ -134,6 +127,11 @@ final class Engine {
                 }
             } else {
                 try store.save(project)
+                do { try WelcomePage.create(for: project) }
+                catch {
+                    try store.delete(project)
+                    throw error
+                }
             }
             return project.id
         } catch {
@@ -332,7 +330,60 @@ final class Engine {
         root.appendingPathComponent("Install Logs", isDirectory: true).appendingPathComponent("\(formula.rawValue).log")
     }
 
-    func install(_ formula: Runtime) throws { try programs.install(formula, log: installLog(formula)) }
+    private var catalogPackages: [Runtime: HomebrewCatalog.Package] {
+        Dictionary((componentCatalog?.packages ?? []).map { ($0.formula, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func runtimeOptions(_ projects: [Project]) -> [RuntimeOption] {
+        let packages = catalogPackages
+        let saved = Set(projects.flatMap { [$0.configuration.web, $0.configuration.php, $0.configuration.database] })
+        let available = packages.values.filter { package in
+            guard !package.retired else { return false }
+            guard package.formula.series == nil, package.formula.kind != .web,
+                  let series = Runtime.releaseSeries(package.version.release),
+                  let fixed = Runtime(rawValue: "\(package.formula.rawValue)@\(series)") else { return true }
+            return packages[fixed]?.retired != false
+        }.map(\.formula)
+        let adopted = Set(Runtime.defaults.compactMap { programs.homebrewFormula(for: $0) })
+        let optional = Set(programs.installedFormulae() + available).subtracting(adopted)
+        let runtimes = optional.union(saved).union(Runtime.defaults)
+        let active = activeRuntimes(projects)
+        return runtimes.map { RuntimeOption($0, programs: programs, packages: packages, active: active) }.sorted { first, second in
+            if first.installed != second.installed { return first.installed }
+            if first.bundled != second.bundled { return first.bundled }
+            return first.name.compare(second.name, options: .numeric) == .orderedAscending ||
+                (first.name == second.name && first.id < second.id)
+        }
+    }
+
+    func refreshComponents() throws {
+        let updated = try HomebrewCatalog.fetch(working: root)
+        let data = try JSONEncoder().encode(updated)
+        try writePrivate(String(decoding: data, as: UTF8.self), to: catalogFile)
+        componentCatalog = updated
+    }
+
+    func install(_ runtime: Runtime) throws {
+        reapStoppedProjects()
+        let projects = try store.list()
+        let option = RuntimeOption(runtime, programs: programs, packages: catalogPackages, active: activeRuntimes(projects))
+        guard let change = option.change else { throw Failure("Refresh the catalog to check for an available version of \(runtime.label).") }
+        if let reason = change.reason { throw Failure(reason) }
+        if runtime.kind == .database {
+            for project in projects where project.database != nil {
+                let database = project.configuration.database
+                if programs.has(database) && (database == runtime || programs.homebrewFormula(for: database) == change.formula) {
+                    try Database(programs: programs, secrets: passwords, project: project, paths: paths(project)).rememberRuntimeVersion()
+                }
+            }
+        }
+        try programs.install(change.formula, version: change.target, log: installLog(runtime))
+        if change.action == .switchSource { try programs.useHomebrew(change.formula, for: runtime) }
+    }
+
+    private func activeRuntimes(_ projects: [Project]) -> Set<Runtime> {
+        Set(projects.filter { running[$0.id] != nil }.flatMap { runtimes(for: $0) })
+    }
 
     func changeDatabase(_ edit: DatabaseEdit) throws {
         let original = try project(edit.id)
@@ -425,11 +476,13 @@ final class Engine {
         return ProjectPaths(root: directory)
     }
 
-    private func checkRuntimes(_ project: Project) throws {
+    private func runtimes(for project: Project) -> [Runtime] {
         let options = project.configuration
-        guard programs.has(.caddy) else { throw Failure("The local HTTPS service is missing. Reinstall RAVP.") }
-        let needed = Set([options.web] + (project.php ? [options.php] : []) + (project.database == nil ? [] : [options.database]))
-        for runtime in Runtime.allCases where needed.contains(runtime) && !programs.has(runtime) {
+        return [.caddy, options.web] + (project.php ? [options.php] : []) + (project.database == nil ? [] : [options.database])
+    }
+
+    private func checkRuntimes(_ project: Project) throws {
+        for runtime in runtimes(for: project) where !programs.has(runtime) {
             let action = programs.isBundled(runtime) ? "Reinstall RAVP to restore it." : "Install it in Settings → Components."
             throw Failure("\(runtime.label) is unavailable. \(action)")
         }

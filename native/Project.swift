@@ -137,6 +137,9 @@ struct ProjectPaths {
     func databaseLog(for runtime: Runtime) -> URL {
         root.appendingPathComponent(runtime.isMySQL ? "mysql.log" : "mariadb.log")
     }
+    func databaseVersion(for runtime: Runtime) -> URL {
+        root.appendingPathComponent(runtime.isMySQL ? "mysql-version" : "mariadb-version")
+    }
     var phpConfig: URL { root.appendingPathComponent("php-fpm.conf") }
     var phpSocket: URL { root.appendingPathComponent("php.sock") }
     var phpLog: URL { root.appendingPathComponent("php.log") }

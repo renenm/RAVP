@@ -1,6 +1,60 @@
 import Foundation
 import Darwin
 
+enum WelcomePage {
+    static func create(for project: Project) throws {
+        guard project.php else { return }
+        let files = FileManager.default
+        let indexes: Set = ["index.php", "index.html", "index.htm", "index.txt"]
+        let entries = try files.contentsOfDirectory(atPath: project.folder)
+        guard !entries.contains(where: { indexes.contains($0.lowercased()) }) else { return }
+
+        let index = URL(fileURLWithPath: project.folder).appendingPathComponent("index.php")
+        let fd = open(index.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        if fd < 0 && errno == EEXIST { return }
+        guard fd >= 0 else { throw Failure("RAVP could not create the PHP welcome page at \(index.path). Check the folder permissions.") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try file.write(contentsOf: Data(page(name: project.name).utf8))
+            try file.close()
+        } catch {
+            try? files.removeItem(at: index)
+            throw error
+        }
+    }
+
+    private static func page(name: String) -> String {
+        """
+        <?php
+        if (!in_array(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH), ['/', '/index.php'], true)) {
+            http_response_code(404);
+            exit('Not found.');
+        }
+
+        $name = htmlspecialchars(base64_decode('\(Data(name.utf8).base64EncodedString())'), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $host = htmlspecialchars($_SERVER['HTTP_HOST'] ?? 'localhost', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $version = PHP_VERSION;
+        $sapi = PHP_SAPI;
+        $welcome = <<<HTML
+        <header style="box-sizing:border-box;max-width:934px;margin:24px auto;padding:18px 22px;background:#eff8f2;color:#173b29;border:1px solid #b1dbbf;border-radius:10px;font:16px/1.5 system-ui,sans-serif">
+          <strong>Server created successfully</strong>
+          <div>$name · $host · PHP $version ($sapi)</div>
+          <div>Replace this index.php with your website when it is ready.</div>
+        </header>
+        HTML;
+
+        if (function_exists('phpinfo')) {
+            ob_start();
+            phpinfo(INFO_GENERAL | INFO_MODULES);
+            $info = ob_get_clean();
+            echo preg_replace_callback('~<body[^>]*>~i', static fn($body) => $body[0] . $welcome, $info, 1);
+        } else {
+            echo '<!doctype html><meta charset="utf-8"><title>RAVP</title>' . $welcome;
+        }
+        """ + "\n"
+    }
+}
+
 struct Route {
     let project: Project
     let paths: ProjectPaths

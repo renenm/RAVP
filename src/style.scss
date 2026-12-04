@@ -277,13 +277,18 @@ input[type='checkbox'] { accent-color: var(--primary); width: 15px; height: 15px
 .settings-nav button[aria-pressed='true'] { color: var(--accent); background: var(--selected); }
 .settings-note { justify-content: space-between; font-size: 13px; }
 .settings-note p { color: var(--ink); }
+.component-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
 .component-group + .component-group { margin-top: 16px; }
 .component-group h3 { margin: 0 0 7px 2px; }
 .settings-note + .component-group { margin-top: 16px; }
+.component-versions { margin-top: 6px; }
+.component-versions summary { display: flex; align-items: center; gap: 5px; padding: 5px 2px; font-size: 13px; font-weight: 600; }
+.component-versions[open] .symbol-chevron { transform: rotate(90deg); }
 .component-row { padding: 10px 12px; }
 .component-row + .component-row { border-top: 1px solid var(--line); }
 .component-summary { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
 .component-summary p { font-size: 12px; }
+.component-summary button, .component-toolbar button, .settings-note button { flex-shrink: 0; }
 .install-result { margin-top: 7px; }
 .install-result .feedback { margin-bottom: 4px; }
 .appearance-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
