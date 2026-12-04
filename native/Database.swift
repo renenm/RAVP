@@ -131,6 +131,11 @@ struct Database {
         var lockedOldUser = false
         var revokedOldGrant = false
         do {
+            if renamed {
+                try query("ALTER USER \(account(current.user)) ACCOUNT LOCK;", user: admin, password: managementPassword)
+                lockedOldUser = true
+                try checkUsernameChange(current.user, adminPassword: managementPassword)
+            }
             if moved {
                 try query("CREATE DATABASE `\(next.name)` CHARACTER SET utf8mb4;", user: admin, password: managementPassword)
                 createdDatabase = true
@@ -152,10 +157,7 @@ struct Database {
                 }
             }
             try query("SELECT 1;", user: next.user, password: newPassword, database: next.name)
-            if renamed {
-                try query("ALTER USER \(account(current.user)) ACCOUNT LOCK;", user: admin, password: managementPassword)
-                lockedOldUser = true
-            } else if moved {
+            if moved && !renamed {
                 try query(revoke(current), user: admin, password: managementPassword)
                 revokedOldGrant = true
             }
@@ -182,6 +184,34 @@ struct Database {
         if renamed {
             // The account is already locked. Delete it if possible so names can be reused.
             try? query("DROP USER \(account(current.user));", user: admin, password: managementPassword)
+        }
+    }
+
+    private func checkUsernameChange(_ user: String, adminPassword: String) throws {
+        // The account is locked against new connections. Existing sessions could still create objects.
+        let statement = """
+            SELECT 'Close its active database connections and try again.'
+            FROM information_schema.PROCESSLIST WHERE CAST(USER AS BINARY) = \(literal(user)) LIMIT 1;
+
+            SELECT CONCAT(object_kind, ' ', schema_name, '.', object_name,
+                          ' uses this account as its DEFINER. Update the SQL definition before retrying.')
+            FROM (
+                SELECT 'View' AS object_kind, TABLE_SCHEMA AS schema_name, TABLE_NAME AS object_name, DEFINER
+                FROM information_schema.VIEWS
+                UNION ALL SELECT 'Routine', ROUTINE_SCHEMA, ROUTINE_NAME, DEFINER FROM information_schema.ROUTINES
+                UNION ALL SELECT 'Trigger', TRIGGER_SCHEMA, TRIGGER_NAME, DEFINER FROM information_schema.TRIGGERS
+                UNION ALL SELECT 'Event', EVENT_SCHEMA, EVENT_NAME, DEFINER FROM information_schema.EVENTS
+            ) AS dependencies
+            WHERE CAST(SUBSTRING_INDEX(DEFINER, '@', 1) AS BINARY) = \(literal(user))
+              AND LOWER(SUBSTRING(DEFINER, \(user.count + 1))) = '@localhost'
+            LIMIT 1;
+            """
+        let output = Pipe()
+        try query(statement, user: admin, password: adminPassword, output: output.fileHandleForWriting)
+        try output.fileHandleForWriting.close()
+        let result = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        if let message = result.split(whereSeparator: \.isNewline).first {
+            throw Failure("Cannot change the username \(user). \(message)")
         }
     }
 
@@ -218,7 +248,8 @@ struct Database {
             let input = try FileHandle(forReadingFrom: sql)
             try FileManager.default.removeItem(at: sql)
             defer { try? input.close() }
-            try Command.run(executable(runtime.databaseClient), options + (database.map { [$0] } ?? []),
+            let args = options + ["--batch", "--skip-column-names"] + (database.map { [$0] } ?? [])
+            try Command.run(executable(runtime.databaseClient), args,
                             input: input, output: output, failure: "\(runtime.label) rejected the operation.")
         }
     }

@@ -1,9 +1,10 @@
-import { componentGroups, componentLabel, hostFor, type ComponentKind, type Draft, type Instance, type Snapshot } from './model';
+import { componentGroups, componentLabel, type ComponentKind, type Draft, type Instance, type Snapshot } from './model';
 import { availableComponents } from './settings';
 import { Dialog, Feedback, Field, Symbol } from './ui';
 
 export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, onClose, pickFolder, openComponents, save }: {
-  draft: Draft; editing?: Instance; snapshot: Snapshot; busy: string; error: string; onChange: (draft: Draft) => void;
+  draft: Draft; editing?: Instance; snapshot: Snapshot; busy: string; error: string;
+  onChange: (draft: Draft, field?: 'name' | 'host') => void;
   onClose: () => void; pickFolder: () => void; openComponents: () => void; save: () => void;
 }) {
   const { options } = draft;
@@ -12,25 +13,25 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
   const selected = [options.web, ...(draft.php ? [options.php] : []), ...(needsDatabase ? [options.database] : [])];
   const missing = snapshot.components.filter((item) => selected.includes(item.id) && !item.installed);
   const lockedFolder = editing?.kind === 'wordpress';
+  const canDisablePHP = !!editing && editing.kind !== 'wordpress';
 
   function componentSelect(kind: ComponentKind, fixed = false) {
     const choices = components.filter((item) => item.kind === kind);
     const placeholder = choices.length === 0 || !choices.some((item) => item.id === options[kind]);
     return <Field label={componentGroups[kind]}>
       <select value={kind === 'php' && !draft.php ? '' : options[kind]} disabled={fixed}
-        onChange={(event) => onChange({ ...draft, php: kind === 'php' || draft.php, options: { ...options, [kind]: event.target.value } })}>
-        {kind === 'php' && !draft.php && <option value="" disabled>Static files only</option>}
+        onChange={(event) => {
+          const value = event.target.value;
+          if (kind === 'php' && value === '') onChange({ ...draft, php: false });
+          else onChange({ ...draft, php: kind === 'php' || draft.php, options: { ...options, [kind]: value } });
+        }}>
+        {kind === 'php' && canDisablePHP && <option value="">Static files only</option>}
         {placeholder && <option value={options[kind]}>{snapshot.components.find(({ id }) => id === options[kind])?.name ?? 'Loading…'}</option>}
         {choices.map((item) => <option key={item.id} value={item.id}>
           {componentLabel(item)}{item.bundled ? ' · Included' : item.installed ? '' : ' · Install required'}
         </option>)}
       </select>
     </Field>;
-  }
-
-  function rename(name: string) {
-    const generated = !editing && draft.host === hostFor(draft.name, snapshot.projects);
-    onChange({ ...draft, name, host: generated ? hostFor(name, snapshot.projects) : draft.host });
   }
 
   return <Dialog title={editing ? 'Instance Settings' : 'New Server Instance'} onClose={onClose} wide>
@@ -45,9 +46,10 @@ export function InstanceForm({ draft, editing, snapshot, busy, error, onChange, 
             {!lockedFolder && <button type="button" onClick={pickFolder}>Change Folder…</button>}
           </div>
           <div className="form-grid">
-            <Field label="Name"><input required maxLength={80} value={draft.name} onChange={(event) => rename(event.target.value)} /></Field>
+            <Field label="Name"><input required maxLength={80} value={draft.name}
+              onChange={(event) => onChange({ ...draft, name: event.target.value }, 'name')} /></Field>
             <Field label="Local Hostname"><input required spellCheck={false} autoCapitalize="none" autoCorrect="off" value={draft.host}
-              placeholder="my-site.test" onChange={(event) => onChange({ ...draft, host: event.target.value })} /></Field>
+              placeholder="my-site.test" onChange={(event) => onChange({ ...draft, host: event.target.value }, 'host')} /></Field>
           </div>
           {!editing && <label className="wordpress-choice">
             <input type="checkbox" checked={draft.kind === 'wordpress'}

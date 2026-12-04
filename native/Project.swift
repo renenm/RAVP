@@ -54,6 +54,11 @@ struct Project: Codable, Identifiable {
     var managedHostname: String? { configuration.manageHosts && supportsHostsMapping ? host : nil }
     var url: URL { URL(string: "https://\(host)" + (httpsPort == Routing.sharedPort ? "" : ":\(httpsPort)"))! }
 
+    static func folderExists(at path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
     init(_ draft: ProjectDraft, updating original: Project? = nil) throws {
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let host = draft.host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -66,11 +71,10 @@ struct Project: Codable, Identifiable {
         }
         let customPort = (1024...65535).contains(draft.port)
         guard options.routing == .shared || customPort else { throw Failure("Choose an HTTPS port between 1024 and 65535.") }
-        var isDirectory: ObjCBool = false
         let folder = URL(fileURLWithPath: draft.folder).resolvingSymlinksInPath().standardizedFileURL
         guard draft.folder.hasPrefix("/"), folder.path != "/",
               folder.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
-              FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+              Self.folderExists(at: folder.path) else {
             throw Failure("Choose an existing folder to serve.")
         }
         guard options.web.kind == .web, options.php.kind == .php, options.database.kind == .database else {

@@ -68,8 +68,12 @@ export function hostFor(name: string, instances: InstanceView[]) {
   return host;
 }
 
+export function nameFromFolder(folder: string) {
+  return (folder.split('/').filter(Boolean).at(-1) ?? 'Local site').slice(0, 80);
+}
+
 export function fromFolder(folder: string, snapshot: Snapshot): Draft {
-  const name = (folder.split('/').filter(Boolean).at(-1) ?? 'Local site').slice(0, 80);
+  const name = nameFromFolder(folder);
   const used = new Set(snapshot.projects.filter(({ project }) => !project.archived && project.options?.routing !== 'shared')
     .map(({ project }) => project.port));
   let port = 8443;

@@ -12,8 +12,19 @@ struct Route {
             content = "reverse_proxy 127.0.0.1:\(backend)"
         } else {
             let socket = caddyQuote("unix/" + paths.phpSocket.path)
-            let php = project.php ? "php_fastcgi \(socket) {\n  env SERVER_PORT \(project.httpsPort)\n}" :
-                "@php path_regexp php (?i)[.]php(?:/|$)\nrespond @php 404"
+            let php = project.php ? """
+                @htmlDirectory {
+                  file {path}/index.html
+                  not path */
+                }
+                route {
+                  redir @htmlDirectory ./{http.request.orig_uri.path.file_escaped}/{orig_?query} 308
+                  php_fastcgi \(socket) {
+                    try_files {path} {path}/index.php {path}/index.html index.php
+                    env SERVER_PORT \(project.httpsPort)
+                  }
+                }
+                """ : "@php path_regexp php (?i)[.]php(?:/|$)\nrespond @php 404"
             content = "root * \(caddyQuote(project.folder))\n\(php)\nfile_server"
         }
         return """

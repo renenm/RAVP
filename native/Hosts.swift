@@ -1,9 +1,10 @@
 import Foundation
 
 enum Hosts {
-    static func synchronize(_ hosts: [String]) throws {
+    static func synchronize(_ hosts: [String], requiring hostname: String?) throws {
         let names = Array(Set(hosts)).sorted()
-        let preview = Command.process("/usr/bin/perl", ["-e", update, "--", "check", "/private/etc/hosts"] + names)
+        let inputs = ["/private/etc/hosts", hostname ?? ""] + names
+        let preview = Command.process("/usr/bin/perl", ["-e", update, "--", "check"] + inputs)
         let errors = Pipe()
         preview.standardError = errors
         try preview.run()
@@ -15,7 +16,7 @@ enum Hosts {
             throw Failure(message.isEmpty ? "RAVP could not read the local hosts file." : message)
         }
 
-        try Administrator.run("/usr/bin/perl", ["-e", update, "--", "write", "/private/etc/hosts"] + names,
+        try Administrator.run("/usr/bin/perl", ["-e", update, "--", "write"] + inputs,
                               failure: "macOS did not register the local address. Start the instance again and approve the macOS prompt.")
         try? Command.run("/usr/bin/dscacheutil", ["-flushcache"], failure: "Could not refresh the DNS cache.")
     }
@@ -25,7 +26,7 @@ enum Hosts {
         use warnings;
         use File::Basename qw(dirname);
         use File::Temp qw(tempfile);
-        my ($mode, $path, @hosts) = @ARGV;
+        my ($mode, $path, $required, @hosts) = @ARGV;
         my $label = qr/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/;
         my $domain = qr/(?:$label\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?/;
         for my $host (@hosts) {
@@ -63,7 +64,11 @@ enum Hosts {
         my @entries;
         for my $host (sort @hosts) {
             my $existing = $addresses{$host} // {};
-            die "$host already has a manual mapping in the hosts file.\n" if grep { $_ ne '127.0.0.1' } keys %$existing;
+            if (grep { $_ ne '127.0.0.1' } keys %$existing) {
+                die "$host already has a manual mapping in the hosts file. Choose another hostname in Instance Settings.\n"
+                    if $host eq $required;
+                next;
+            }
             push @entries, "127.0.0.1\t$host\n" unless $existing->{'127.0.0.1'};
         }
         my $updated = $outside;

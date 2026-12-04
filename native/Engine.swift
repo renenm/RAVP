@@ -75,12 +75,12 @@ final class Engine {
     private let programs: Programs
     private let passwords: any Credentials
     private let router: Router
-    private let updateHosts: ([String]) throws -> Void
+    private let updateHosts: ([String], String?) throws -> Void
     private var running: [UUID: ServiceSet] = [:]
 
     init(root customRoot: URL? = nil, programs: Programs = Programs(), passwords: any Credentials = Passwords(),
          authorizeStandardPorts: @escaping StandardPorts.Authorize = StandardPorts.authorize,
-         updateHosts: @escaping ([String]) throws -> Void = Hosts.synchronize) throws {
+         updateHosts: @escaping ([String], String?) throws -> Void = Hosts.synchronize) throws {
         if let customRoot {
             root = customRoot
         } else {
@@ -159,7 +159,7 @@ final class Engine {
             if updateAddress { try WordPress(project: updated, paths: paths).writeAddress() }
             try store.save(updated)
             saved = true
-            if updateHostname && (!wasRunning || updated.managedHostname == nil) { try syncHosts() }
+            if updateHostname && (!wasRunning || updated.managedHostname == nil) { try syncHosts(requiring: updated.managedHostname) }
             if wasRunning { try start(edit.id) }
         } catch {
             let editError = error
@@ -201,21 +201,26 @@ final class Engine {
         try checkAddress(item)
         item.archived = nil
         try store.save(item)
-        if item.managedHostname != nil {
-            do { try syncHosts() }
+        if let hostname = item.managedHostname {
+            do { try syncHosts(requiring: hostname) }
             catch { try store.save(original); throw error }
         }
     }
 
-    private func syncHosts() throws {
+    private func syncHosts(requiring hostname: String? = nil) throws {
         let hosts = try store.list().filter { $0.archived != true }.compactMap(\.managedHostname)
-        try updateHosts(hosts)
+        try updateHosts(hosts, hostname)
     }
 
     func start(_ id: UUID) throws {
         reapStoppedProjects()
         let project = try project(id)
         if running[id] != nil { return }
+        guard Project.folderExists(at: project.folder) else {
+            let recovery = project.kind == .wordpress ? "Put the WordPress folder back at this path." :
+                "Choose the current website folder in Instance Settings → Change Folder."
+            throw Failure("The website folder is unavailable at \(project.folder).\n\(recovery)")
+        }
         try checkRuntimes(project)
         let paths = paths(project)
         try paths.prepare()
@@ -225,7 +230,7 @@ final class Engine {
         guard sharesPort || !canConnect(to: project.httpsPort) else {
             throw Failure("HTTPS port \(project.httpsPort) is already in use. Stop the other server or choose a custom port in Instance Settings.")
         }
-        if project.managedHostname != nil { try syncHosts() }
+        if let hostname = project.managedHostname { try syncHosts(requiring: hostname) }
         if project.kind == .wordpress { try WordPress(project: project, paths: paths).writeAddress() }
         var services = ServiceSet()
         do {

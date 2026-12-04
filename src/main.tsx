@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import icon from './assets/ravp.png';
 import { InstanceForm } from './instance-form';
 import { Settings, type Installation, type SettingsPane } from './settings';
-import { bridge, componentLabel, defaultOptions, errorMessage, fromFolder, invoke, legacyOptions,
+import { bridge, componentLabel, defaultOptions, errorMessage, fromFolder, hostFor, invoke, legacyOptions, nameFromFolder,
   type Component, type DatabaseEdit, type Draft, type Instance, type InstanceView, type Snapshot, type Theme } from './model';
 import { CopyButton, Dialog, Feedback, Field, Symbol } from './ui';
 import './style.scss';
@@ -11,7 +11,7 @@ import './style.scss';
 const empty: Snapshot = { projects: [], components: [], homebrew: false, defaults: defaultOptions };
 const startMessage = 'Starting instance… Approve the macOS prompt if it appears.';
 type Action = 'start' | 'stop' | 'trust' | 'open' | 'logs' | 'showFolder' | 'archive' | 'restore';
-type Editor = { draft: Draft; id?: string };
+type Editor = { draft: Draft; id?: string; nameEdited?: boolean; hostEdited?: boolean };
 
 function App() {
   const [snapshot, setSnapshot] = useState(empty);
@@ -80,14 +80,14 @@ function App() {
     } catch (reason) { setError(errorMessage(reason)); }
   }
 
-  async function perform(label: string, operation: () => Promise<void>) {
+  async function perform(label: string, operation: () => Promise<void>, reportError: (message: string) => void = setError) {
     if (pending.current) return;
     pending.current = true;
-    setError('');
+    reportError('');
     setNotice('');
     setBusy(label);
     try { await operation(); }
-    catch (reason) { setError(errorMessage(reason)); }
+    catch (reason) { reportError(errorMessage(reason)); }
     finally { pending.current = false; setBusy(''); }
   }
 
@@ -122,7 +122,7 @@ function App() {
     const { name, folder, host, port, kind, php, options } = instance;
     setError('');
     setNotice('');
-    setEditor({ id: instance.id, draft: { name, folder, host, port, kind, php, options: { ...(options ?? legacyOptions), manageHosts: true } } });
+    setEditor({ id: instance.id, draft: { name, folder, host, port, kind, php, options: options ?? legacyOptions } });
   }
 
   function closeEditor() {
@@ -131,15 +131,19 @@ function App() {
     setError('');
   }
 
+  function changeDraft(current: Editor, draft: Draft, field?: 'name' | 'host') {
+    const hostEdited = current.hostEdited || field === 'host';
+    const host = field === 'name' && !current.id && !hostEdited ? hostFor(draft.name, snapshot.projects) : draft.host;
+    setEditor({ ...current, draft: { ...draft, host }, nameEdited: current.nameEdited || field === 'name', hostEdited });
+  }
+
   function changeFolder(current: Editor) {
     void perform('Choosing a folder…', async () => {
       const folder = await invoke<string>('pickFolder', { folder: current.draft.folder });
-      if (folder && folder !== current.draft.folder) {
-        const suggestion = fromFolder(folder, snapshot);
-        setEditor({ ...current, draft: { ...current.draft, folder,
-          name: current.id ? current.draft.name : suggestion.name,
-          host: current.id ? current.draft.host : suggestion.host } });
-      }
+      if (!folder || folder === current.draft.folder) return;
+      const name = current.id || current.nameEdited ? current.draft.name : nameFromFolder(folder);
+      const host = current.id || current.hostEdited ? current.draft.host : hostFor(name, snapshot.projects);
+      setEditor({ ...current, draft: { ...current.draft, folder, name, host } });
     });
   }
 
@@ -172,11 +176,11 @@ function App() {
     });
   }
 
-  function changeDatabase(data: DatabaseEdit, onSave: () => void) {
+  function changeDatabase(data: DatabaseEdit, onSave: () => void, onError: (message: string) => void) {
     void perform('Saving database credentials…', async () => {
       setSnapshot(await invoke<Snapshot>('changeDatabase', data));
       onSave();
-    });
+    }, onError);
   }
 
   function install(item: Component) {
@@ -234,7 +238,7 @@ function App() {
                 </div>
               </div>)}
             </div> : <p>No archived instances.</p>}
-          </> : active ? <InstanceDetails key={active.project.id} item={active} busy={!!busy} error={error} feedback={busy}
+          </> : active ? <InstanceDetails key={active.project.id} item={active} busy={!!busy} feedback={busy}
             action={action} nameOf={nameOf} edit={() => editInstance(active.project)} changeDatabase={changeDatabase} />
             : <div className="empty">
               <img src={icon} width="124" height="124" alt="" />
@@ -251,20 +255,44 @@ function App() {
       showLog={(item) => { void invoke('installLog', { formula: item.id }).catch((reason: unknown) => setError(errorMessage(reason))); }}
       openHomebrew={() => { void invoke('openHomebrew').catch((reason: unknown) => setError(errorMessage(reason))); }} />
       : editor && <InstanceForm draft={editor.draft} editing={editing} snapshot={snapshot} busy={busy} error={error}
-        onChange={(draft) => setEditor({ ...editor, draft })} onClose={closeEditor} pickFolder={() => changeFolder(editor)}
+        onChange={(draft, field) => changeDraft(editor, draft, field)} onClose={closeEditor} pickFolder={() => changeFolder(editor)}
         openComponents={() => setSettings('components')} save={() => save(editor)} />}
   </div>;
 }
 
-function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, changeDatabase }: {
-  item: InstanceView; busy: boolean; error: string; feedback: string; action: (method: Action, id: string) => void;
-  nameOf: (id: string) => string; edit: () => void; changeDatabase: (data: DatabaseEdit, onSave: () => void) => void;
+function InstanceDetails({ item, busy, feedback, action, nameOf, edit, changeDatabase }: {
+  item: InstanceView; busy: boolean; feedback: string; action: (method: Action, id: string) => void;
+  nameOf: (id: string) => string; edit: () => void;
+  changeDatabase: (data: DatabaseEdit, onSave: () => void, onError: (message: string) => void) => void;
 }) {
   const { project, address, running, trusted } = item;
   const [dialog, setDialog] = useState<'credentials' | 'trust' | 'archive' | null>(null);
+  const [credentialsError, setCredentialsError] = useState('');
+  const actionsMenu = useRef<HTMLDetailsElement>(null);
   const options = project.options ?? legacyOptions;
   const db = project.database;
   const request = (method: Action) => action(method, project.id);
+
+  useEffect(() => {
+    const menu = actionsMenu.current;
+    if (!menu) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (menu.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !menu.open) return;
+      event.preventDefault();
+      const restoreFocus = menu.contains(document.activeElement);
+      menu.open = false;
+      if (restoreFocus) menu.querySelector('summary')?.focus();
+    };
+    document.addEventListener('click', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('click', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, []);
 
   function open() {
     if (trusted) request('open');
@@ -276,7 +304,7 @@ function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, ch
     const form = new FormData(event.currentTarget);
     const password = String(form.get('password'));
     changeDatabase({ id: project.id, name: String(form.get('name')), user: String(form.get('user')),
-      ...(password ? { password } : {}) }, () => setDialog(null));
+      ...(password ? { password } : {}) }, () => setDialog(null), setCredentialsError);
   }
 
   return <>
@@ -293,7 +321,7 @@ function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, ch
         <button disabled={busy} className={running ? '' : 'primary'} onClick={() => request(running ? 'stop' : 'start')}>
           <Symbol name={running ? 'stop' : 'play'} />{running ? 'Stop' : 'Start'}
         </button>
-        <details className="instance-menu">
+        <details className="instance-menu" ref={actionsMenu}>
           <summary className="icon-button" title="Instance Actions" aria-label="Instance Actions"><Symbol name="more" /></summary>
           <div className="menu-options" onClick={(event) => { event.currentTarget.closest('details')!.open = false; }}>
             <button disabled={busy} onClick={edit}>Instance Settings…</button>
@@ -326,7 +354,8 @@ function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, ch
       </section>
       <section className="panel detail" aria-labelledby="database-label">
         <header className="detail-title"><span className="glyph"><Symbol name="database" /></span><h2 id="database-label">Database</h2>
-          {db && <button className="ghost detail-action" disabled={busy} onClick={() => setDialog('credentials')}>Edit Credentials…</button>}
+          {db && <button className="ghost detail-action" disabled={busy}
+            onClick={() => { setCredentialsError(''); setDialog('credentials'); }}>Edit Credentials…</button>}
         </header>
         {db ? <dl>
           <div><dt>Version</dt><dd>{nameOf(options.database)}</dd></div>
@@ -341,7 +370,7 @@ function InstanceDetails({ item, busy, error, feedback, action, nameOf, edit, ch
     {dialog === 'credentials' && db && <Dialog title="Database Credentials" onClose={() => { if (!busy) setDialog(null); }}>
       <form onSubmit={saveCredentials}>
         <div className="dialog-body">
-          <Feedback error={error} busy={feedback} />
+          <Feedback error={credentialsError} busy={feedback} />
           <fieldset className="form-fields" disabled={busy}>
             <div className="form-grid">
               <Field label="Database Name"><input name="name" defaultValue={db.name} required /></Field>

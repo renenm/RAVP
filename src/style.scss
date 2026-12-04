@@ -215,6 +215,8 @@ summary::-webkit-details-marker { display: none; }
 .menu-options button { width: 100%; justify-content: flex-start; border-color: transparent; padding-inline: 8px; white-space: nowrap; }
 .archive-list { margin-top: 20px; }
 .archive-row { display: flex; gap: 14px; justify-content: space-between; align-items: center; padding: 12px 15px; }
+.archive-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.archive-row > .actions { flex-shrink: 0; }
 .archive-row + .archive-row { border-top: 1px solid var(--line); }
 
 .dialog {

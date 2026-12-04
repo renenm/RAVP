@@ -72,8 +72,11 @@ struct Smoke {
         if try !value() { throw Failure(label) }
     }
 
-    private static func rejects(_ label: String, _ value: () throws -> Void) throws {
-        do { try value() } catch { return }
+    private static func rejects(_ label: String, containing expected: String? = nil, _ value: () throws -> Void) throws {
+        do { try value() } catch {
+            if let expected { try require(error.localizedDescription.contains(expected), "\(label) (\(error.localizedDescription))") }
+            return
+        }
         throw Failure(label)
     }
 
@@ -180,19 +183,23 @@ struct Smoke {
         let file = working.appendingPathComponent("hosts")
         let manual = "# Manual entries\n127.0.0.1 localhost manual.test\n192.0.2.1 custom.test\n"
         try writePrivate(manual, to: file)
-        func update(_ hosts: [String]) throws {
-            try Command.run("/usr/bin/perl", ["-e", Hosts.update, "--", "write", file.path] + hosts,
-                            failure: "Hosts update was rejected.")
-        }
-        try update(["zeta.tld", "alpha.local", "manual.test"])
+        let names = ["zeta.tld", "alpha.local", "manual.test", "custom.test"]
+        try updateHostsFile(file, names, requiring: "alpha.local")
         let added = try String(contentsOf: file, encoding: .utf8)
         try require(added == manual + "# BEGIN RAVP\n127.0.0.1\talpha.local\n127.0.0.1\tzeta.tld\n# END RAVP\n",
                     "Hosts sync changed manual entries or added duplicates")
-        try rejects("Hosts sync accepted a conflicting manual hostname") { try update(["custom.test"]) }
+        try rejects("Hosts sync accepted a conflicting manual hostname") {
+            try updateHostsFile(file, names, requiring: "custom.test")
+        }
         try require(try String(contentsOf: file, encoding: .utf8) == added, "Failed hosts sync changed the file")
-        try update([])
+        try updateHostsFile(file, ["custom.test"])
         try require(try String(contentsOf: file, encoding: .utf8) == manual, "Hosts cleanup changed manual entries")
-        print("PASS managed .local and custom hosts, manual mappings and removal")
+        print("PASS managed .local and custom hosts, isolated manual conflicts and removal")
+    }
+
+    private static func updateHostsFile(_ file: URL, _ hosts: [String], requiring hostname: String? = nil) throws {
+        try Command.run("/usr/bin/perl", ["-e", Hosts.update, "--", "write", file.path, hostname ?? ""] + hosts,
+                        failure: "Hosts update was rejected.")
     }
 
     private static func installationFeedback(working: URL) throws {
@@ -234,34 +241,41 @@ struct Smoke {
             """
         try writePrivate(page, to: folder.appendingPathComponent("index.php"))
         let credentials = MemoryCredentials()
-        var hostnames = [String]()
+        let hosts = working.appendingPathComponent("bundled-hosts")
+        let manual = "127.0.0.1 localhost\n192.0.2.1 taken.test other.test\n"
+        try writePrivate(manual, to: hosts)
         func launch(using directory: URL) throws -> Engine {
             try Engine(root: root, programs: Programs(prefix: prefix, bundle: directory), passwords: credentials,
-                       updateHosts: { hostnames = $0 })
+                       updateHosts: { try updateHostsFile(hosts, $0, requiring: $1) })
         }
 
-        func request(_ id: UUID, on engine: Engine, query: String = "") throws -> String {
+        func request(_ id: UUID, on engine: Engine, path: String = "/") throws -> String {
             let view = try engine.view(id)
-            let certificate = root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt")
+            let certificate = ca(for: view)
             let output = working.appendingPathComponent("local-response")
             try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
                 "--retry", "4", "--retry-all-errors", "--retry-delay", "1", "--max-time", "3",
                 "--resolve", "\(view.project.host):\(view.project.httpsPort):127.0.0.1", "--cacert", certificate.path,
-                "--output", output.path, view.address + "/" + query], errorOutput: .standardError,
-                failure: "The bundled Apache/PHP/MariaDB stack did not serve the site.")
+                "--output", output.path, view.address + path], errorOutput: .standardError,
+                failure: "The bundled stack did not serve \(view.address + path).")
             return try String(contentsOf: output, encoding: .utf8)
         }
 
-        func checkDirectoryRedirect(_ view: ProjectView) throws {
+        func ca(for view: ProjectView) -> URL {
+            let directory = view.project.routed ? root.appendingPathComponent("router") : URL(fileURLWithPath: view.logs)
+            return directory.appendingPathComponent("caddy-data/caddy/pki/authorities/local/root.crt")
+        }
+
+        func checkDirectoryRedirect(_ view: ProjectView, path: String, location: String) throws {
             let headers = working.appendingPathComponent("directory-redirect")
-            let certificate = root.appendingPathComponent("router/caddy-data/caddy/pki/authorities/local/root.crt")
+            let certificate = ca(for: view)
             try Command.run("/usr/bin/curl", ["--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
                 "--resolve", "\(view.project.host):\(view.project.httpsPort):127.0.0.1", "--cacert", certificate.path,
-                "--dump-header", headers.path, "--output", "/dev/null", view.address + "/nested"], errorOutput: .standardError,
-                failure: "The bundled Apache directory redirect failed.")
+                "--dump-header", headers.path, "--output", "/dev/null", view.address + path], errorOutput: .standardError,
+                failure: "The bundled web server directory redirect failed.")
             let lines = try String(contentsOf: headers, encoding: .utf8).split(whereSeparator: \.isNewline)
-            try require(lines.contains { $0.caseInsensitiveCompare("Location: \(view.address)/nested/") == .orderedSame },
-                        "Apache directory redirect did not retain the public HTTPS URL")
+            try require(lines.contains { $0.caseInsensitiveCompare("Location: \(location)") == .orderedSame },
+                        "Directory redirect had an unexpected location: \(lines)")
         }
 
         var id: UUID
@@ -278,20 +292,84 @@ struct Smoke {
                                      kind: .existing, php: true, options: options)
             id = try first.create(draft)
             try first.start(id)
-            try require(hostnames == ["bundled.test"], "Starting an instance did not register its local address")
+            try require(try String(contentsOf: hosts, encoding: .utf8).contains("127.0.0.1\tbundled.test\n"),
+                        "Starting an instance did not register its local address")
             let phpVersion = snapshot.components.first { $0.id == Runtime.bundledPHP.rawValue }?.version
-            try require(try request(id, on: first, query: "?write=1") == "\(phpVersion ?? "missing"):1", "Bundled PHP did not use the isolated database")
-            try checkDirectoryRedirect(first.view(id))
+            try require(try request(id, on: first, path: "/?write=1") == "\(phpVersion ?? "missing"):1", "Bundled PHP did not use the isolated database")
+            let view = try first.view(id)
+            try checkDirectoryRedirect(view, path: "/nested", location: view.address + "/nested/")
         }
         let updated = try launch(using: relocated)
         defer { updated.stopAll() }
         try updated.start(id)
         try require(try request(id, on: updated).hasSuffix(":1"), "Replacing the application lost database contents or credentials")
+        let view = try updated.view(id)
+        let database = Database(programs: Programs(prefix: prefix, bundle: relocated), secrets: credentials,
+                                project: view.project, paths: ProjectPaths(root: URL(fileURLWithPath: view.logs)))
+        try database.query("CREATE VIEW totals AS SELECT COUNT(*) FROM notes;", user: "root", password: "root", database: "app")
+        try rejects("Username change did not report the dependent view", containing: "View app.totals uses this account as its DEFINER") {
+            try updated.changeDatabase(DatabaseEdit(id: id, name: "app", user: "demo", password: nil))
+        }
+        try require(try updated.view(id).project.database == .initial && updated.view(id).running,
+                    "Blocked username change altered the catalog or stopped the instance")
+        try database.query("SELECT * FROM totals; DROP VIEW totals;", user: "root", password: "root", database: "app")
+        try updated.changeDatabase(DatabaseEdit(id: id, name: "app", user: "demo", password: nil))
+        try require(try updated.view(id).project.database?.user == "demo", "Username change failed after removing the dependency")
+        try database.query("SELECT * FROM notes;", user: "demo", password: "root", database: "app")
         try updated.archive(id)
-        try require(hostnames.isEmpty, "Archiving an instance did not remove its local address")
+        try require(try String(contentsOf: hosts, encoding: .utf8) == manual, "Archiving an instance did not remove its local address")
         try updated.restore(id)
-        try require(hostnames == ["bundled.test"], "Restoring an instance did not restore its local address")
-        print("PASS relocated bundled Apache, PHP, MariaDB and HTTPS, retained database and hostname lifecycle")
+        try require(try String(contentsOf: hosts, encoding: .utf8).contains("127.0.0.1\tbundled.test\n"),
+                    "Restoring an instance did not restore its local address")
+        print("PASS relocated bundled Apache, PHP, MariaDB and HTTPS, retained database and view dependencies")
+
+        let caddySite = working.appendingPathComponent("Caddy Site")
+        let docs = caddySite.appendingPathComponent("docs")
+        try files.createDirectory(at: docs, withIntermediateDirectories: true)
+        try writePrivate("Home", to: caddySite.appendingPathComponent("index.html"))
+        try writePrivate("Docs", to: docs.appendingPathComponent("index.html"))
+        try writePrivate("<?php echo 'PHP';", to: caddySite.appendingPathComponent("check.php"))
+        let options = ProjectOptions(web: .caddy, php: .bundledPHP, database: .bundledMariaDB, routing: .direct, manageHosts: true)
+        var usedPorts = Set([view.project.httpsPort])
+        func caddyDraft(_ host: String) throws -> ProjectDraft {
+            var port = try ephemeralLoopbackPort()
+            while !usedPorts.insert(port).inserted { port = try ephemeralLoopbackPort() }
+            return ProjectDraft(name: host, folder: caddySite.path, host: host, port: port, kind: .existing, php: true, options: options)
+        }
+        let taken = try updated.create(caddyDraft("taken.test"))
+        let other = try updated.create(caddyDraft("other.test"))
+        try rejects("A manual hostname conflict allowed the instance to start") { try updated.start(taken) }
+        let freeDraft = try caddyDraft("free.test")
+        let free = try updated.create(freeDraft)
+        try updated.start(free)
+        try updated.archive(taken)
+        try rejects("A manual hostname conflict allowed the instance to be restored") { try updated.restore(taken) }
+        try updated.edit(ProjectEdit(id: taken, draft: caddyDraft("fixed.test")))
+        try updated.restore(taken)
+        try updated.edit(ProjectEdit(id: other, draft: caddyDraft("other-fixed.test")))
+        let hostEntries = try String(contentsOf: hosts, encoding: .utf8)
+        try require(hostEntries.hasPrefix(manual) && hostEntries.contains("127.0.0.1\tother-fixed.test\n") &&
+                    !hostEntries.contains("127.0.0.1\ttaken.test\n"), "Hostname recovery overwrote a manual mapping or missed the new name")
+        print("PASS starting, archiving, restoring and editing instances with unrelated hostname conflicts")
+
+        try require(try request(free, on: updated) == "Home", "Caddy skipped the root HTML index with PHP enabled")
+        try require(try request(free, on: updated, path: "/docs/") == "Docs", "Caddy skipped the nested HTML index with PHP enabled")
+        try checkDirectoryRedirect(updated.view(free), path: "/docs?lang=en", location: "./docs/?lang=en")
+        try require(try request(free, on: updated, path: "/check.php") == "PHP", "Caddy did not execute PHP alongside HTML indexes")
+        try writePrivate("<?php echo 'Front controller';", to: caddySite.appendingPathComponent("index.php"))
+        try require(try request(free, on: updated) == "Front controller" && request(free, on: updated, path: "/route") == "Front controller",
+                    "Caddy did not prefer the PHP index or preserve the front controller")
+        try updated.stop(free)
+        let moved = working.appendingPathComponent("Moved Site")
+        try files.moveItem(at: caddySite, to: moved)
+        try rejects("Caddy accepted a missing website folder", containing: "Instance Settings → Change Folder") { try updated.start(free) }
+        try require(try !updated.view(free).running, "An instance with a missing website folder was marked running")
+        let recovered = ProjectDraft(name: freeDraft.name, folder: moved.path, host: freeDraft.host, port: freeDraft.port,
+                                     kind: freeDraft.kind, php: freeDraft.php, options: options)
+        try updated.edit(ProjectEdit(id: free, draft: recovered))
+        try updated.start(free)
+        try require(try request(free, on: updated, path: "/docs/") == "Docs", "Selecting the moved folder did not recover the site")
+        print("PASS Caddy HTML and PHP index routing, missing folder detection and folder recovery")
     }
 
     private static func databaseIntegration(working: URL, programs: Programs, runtime: Runtime) throws {
@@ -319,6 +397,11 @@ struct Smoke {
         }
         let new = DatabaseSettings(name: "app_copy", user: "project_user")
         let newPassword = "local test 'quote' \\ backslash"
+        try dbA.query("CREATE VIEW totals AS SELECT SUM(value) FROM a_only;", user: "root", password: "root", database: "app")
+        try rejects("Username change did not report the dependent view", containing: "app.totals") {
+            try dbA.change(from: .initial, to: new, password: newPassword) { _ in throw Failure("Unexpected credential save") }
+        }
+        try dbA.query("SELECT * FROM totals; DROP VIEW totals;", user: "root", password: "root", database: "app")
         try dbA.change(from: .initial, to: new, password: newPassword) { password in
             try credentials.write(password, dbA.project.id, "login")
         }
